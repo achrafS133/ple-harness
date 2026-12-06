@@ -13,9 +13,7 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
 )
 
 WRAP_UP_SEC = 240
-# Stop starting long work when this many seconds remain on the task clock.
 RESERVE_FOR_DONE_SEC = 90
-# When remaining time drops below this, nudge the model to wrap the current step.
 TIME_URGENT_SEC = 600
 RESULT_CHARS = 20_000
 TOOL_RESULT_CHARS = 30_000
@@ -27,6 +25,7 @@ CONTEXT_FULL = re.compile(
 )
 CUT_KEEP = 1000
 MAX_NUDGES = 3
+MAX_EMPTY_NUDGES = 3
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 CACHE_MARK = "claude" in MODEL.lower()
 
@@ -34,7 +33,7 @@ PLAN_SHARE = 0.1
 CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
 MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "2"))
-# Extra verifier pass focused on Tier 1 only when time allows.
+MAX_CONSTRAINT_FIX_ROUNDS = int(os.environ.get("MAX_CONSTRAINT_FIX_ROUNDS", "3"))
 CONSTRAINT_RECHECK = True
 
 DIRECT_MCP_CHARS = 40_000
@@ -53,5 +52,19 @@ TIME_URGENT = {
     "content": (
         "Less than ten minutes remain on the task clock. Finish the current"
         " step; prioritize hard-constraint checks and skip optional polish."
+    ),
+}
+EMPTY_REPLY = {
+    "role": "user",
+    "content": (
+        "Your last turn had no text and no valid tool calls. Either call a tool"
+        " or provide a complete written answer."
+    ),
+}
+INVALID_TOOL_REPLY = {
+    "role": "user",
+    "content": (
+        "One or more tool calls were invalid. Use the exact tool names and valid"
+        " JSON arguments; then continue the task."
     ),
 }

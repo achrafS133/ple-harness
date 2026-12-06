@@ -124,6 +124,30 @@ def time_footer(session: taskbridge.Session, until: float) -> str:
   return f"\n[~{step} min left for this step; ~{total} min left on task]"
 
 
+def _split_tool_calls(
+    message: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+  """Return (valid_calls, invalid_calls) from an assistant message."""
+  valid: list[dict[str, Any]] = []
+  invalid: list[dict[str, Any]] = []
+  for call in message.tool_calls or []:
+    fn = {
+        "name": getattr(getattr(call, "function", None), "name", None),
+        "arguments": getattr(getattr(call, "function", None), "arguments", None),
+    }
+    if not fn["name"]:
+      invalid.append({"id": call.id or f"invalid-{len(invalid)}", "reason": "missing name"})
+      continue
+    valid.append({
+        "id": call.id,
+        "function": {
+            "name": fn["name"],
+            "arguments": fn["arguments"] or "{}",
+        },
+    })
+  return valid, invalid
+
+
 async def agent(
     session: taskbridge.Session,
     messages: list[dict[str, Any]],
@@ -133,10 +157,13 @@ async def agent(
     final: bool = False,
     role: str = "agent",
 ) -> str:
-  nudges, head, waits = 0, "", iter(config.RETRY_WAITS)
+  nudges, empty_nudges, head, waits = 0, 0, "", iter(config.RETRY_WAITS)
   urgent_sent = False
   tool_list = tools if tools else None
+  turn = 0
+  await session.log(f"=== {role} start ===")
   while True:
+    turn += 1
     left = session.time_left()
     if (
         left is not None
@@ -163,23 +190,23 @@ async def agent(
           timeout,
       )
     except asyncio.TimeoutError:
-      wait = next(waits, None)
       if wrap_up:
-        await session.log(f"{role}: model timeout during wrap-up; returning partial answer")
+        await session.log(f"{role}: timeout on wrap-up (turn {turn})")
         return head
+      wait = next(waits, None)
       if wait is not None and left is not None and left > until + 30:
-        await session.log(f"{role}: model call timed out after {timeout:.0f}s; retry")
+        await session.log(f"{role}: model timeout ({timeout:.0f}s), retry")
         await asyncio.sleep(min(wait, max(1.0, left - until)))
         continue
       if left is not None and left < until + 60:
         messages.append(dict(config.WRAP_UP))
         continue
-      await session.log(f"{role}: model call timed out; retry")
+      await session.log(f"{role}: model timeout, retry")
       continue
     except (openai.APIError, openai.APIConnectionError, openai.APITimeoutError) as exc:
       if await recover(session, messages, exc, waits, until):
         continue
-      await session.log(f"{role}: model call failed: {str(exc)[:200]}")
+      await session.log(f"{role}: model failed: {str(exc)[:200]}")
       raise
     waits = iter(config.RETRY_WAITS)
     if reply.usage:
@@ -193,14 +220,48 @@ async def agent(
     message = reply.choices[0].message
     cut = reply.choices[0].finish_reason == "length"
     text = head + (message.content or "")
+    valid_calls, invalid_calls = _split_tool_calls(message)
+
+    if invalid_calls:
+      await session.log(
+          f"{role}: {len(invalid_calls)} invalid tool call(s) on turn {turn}"
+      )
+      dump = message.model_dump(exclude_none=True)
+      dump.pop("tool_calls", None)
+      messages.append(dump)
+      for bad in invalid_calls:
+        messages.append({
+            "role": "tool",
+            "tool_call_id": bad["id"],
+            "content": f"error: invalid tool call ({bad['reason']})",
+        })
+      messages.append(dict(config.INVALID_TOOL_REPLY))
+      continue
+
+    if not wrap_up and not valid_calls and not (message.content or "").strip():
+      empty_nudges += 1
+      await session.log(f"{role}: empty model turn {turn} ({empty_nudges})")
+      if empty_nudges >= config.MAX_EMPTY_NUDGES:
+        if wrap_up or final:
+          return head or session.final_message or ""
+        messages.append(dict(config.EMPTY_REPLY))
+        continue
+      messages.append(dict(config.EMPTY_REPLY))
+      continue
+    empty_nudges = 0
+
     if final and text:
       session.final_message = text
-    turn = message.model_dump(exclude_none=True)
-    if wrap_up or not message.tool_calls:
-      turn.pop("tool_calls", None)
+    turn_msg = message.model_dump(exclude_none=True)
+
+    if wrap_up or not valid_calls:
+      turn_msg.pop("tool_calls", None)
       if message.content:
-        messages.append(turn)
+        messages.append(turn_msg)
       if wrap_up or (message.content and not cut) or nudges == config.MAX_NUDGES:
+        await session.log(
+            f"=== {role} done ({turn} turns, {executor.calc_runs} calc runs) ==="
+        )
         return text
       nudges, head = nudges + 1, text
       messages.append({
@@ -212,14 +273,23 @@ async def agent(
           ),
       })
       continue
+
     nudges, head = 0, ""
-    messages.append(turn)
-    for call in turn["tool_calls"]:
-      await session.log(
-          f"{role}: {call['function']['name']}"
-          f" {call['function']['arguments'][:200]}"
-      )
-      content = await executor.run_tool(call["function"])
+    turn_msg["tool_calls"] = [
+        {
+            "id": c["id"],
+            "type": "function",
+            "function": c["function"],
+        }
+        for c in valid_calls
+    ]
+    messages.append(turn_msg)
+    for call in valid_calls:
+      fn = call["function"]
+      await session.log(f"{role} t{turn}: {fn['name']} {fn['arguments'][:200]}")
+      content = await executor.run_tool(fn)
+      if content.startswith("error:"):
+        await session.log(f"{role}: tool error: {content[:160]}")
       messages.append({
           "role": "tool",
           "tool_call_id": call["id"],
@@ -227,4 +297,4 @@ async def agent(
       })
     remaining = session.time_left()
     if remaining is not None and remaining < config.RESERVE_FOR_DONE_SEC:
-      await session.log(f"{role}: task clock nearly exhausted")
+      await session.log(f"{role}: task clock low ({int(remaining)}s)")

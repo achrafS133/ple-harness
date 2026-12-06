@@ -7,12 +7,16 @@ from __future__ import annotations
 
 import json
 import posixpath
+import re
 from typing import Any
 
 import taskbridge
 
 from harness.config import RESULT_CHARS, TOOL_RESULT_CHARS
 from harness.mcp import MCPBridge
+from harness.prompts import calc_dir
+
+_CALC_CMD = re.compile(r"python3?\s+.*\.py|\.py['\"]?\s*$", re.I)
 
 
 def tool(name: str, description: str, **params: str) -> dict[str, Any]:
@@ -33,8 +37,9 @@ def tool(name: str, description: str, **params: str) -> dict[str, Any]:
 READ_ONLY_TOOLS = [
     tool(
         "bash",
-        "Run bash in the task container (default 120 s). Use for python3 calc"
-        " scripts, tests, and file inspection. Returns exit code and output.",
+        "Run bash in the task container (default 120 s). Required for"
+        " `python3 path/to/script.py` calc runs under _work/calcs/. Returns"
+        " exit code and combined stdout/stderr.",
         command="string",
     ),
     tool("read_file", "Read a text file.", path="string"),
@@ -43,7 +48,8 @@ READ_ONLY_TOOLS = [
 WORKER_BASE_TOOLS = READ_ONLY_TOOLS + [
     tool(
         "write_file",
-        "Create or overwrite a file; parent folders are created.",
+        "Create or overwrite a file; parent folders are created. Use for"
+        " deliverables and Python calc scripts.",
         path="string",
         content="string",
     ),
@@ -93,6 +99,16 @@ def clip_mcp(text: str) -> str:
   )
 
 
+def normalize_tool_call(fn: dict[str, Any]) -> tuple[str | None, str]:
+  """Validate tool call shape; return (name, error_message). error empty if ok."""
+  name = fn.get("name")
+  if not name or not isinstance(name, str):
+    return None, "error: tool call missing function name"
+  if not str(name).strip():
+    return None, "error: tool name is empty"
+  return str(name), ""
+
+
 class ToolExecutor:
   """Runs model tool calls against the task container and MCP bridge."""
 
@@ -103,16 +119,31 @@ class ToolExecutor:
   ):
     self.session = session
     self.mcp = mcp
+    self.calc_runs = 0
 
   def _path(self, path: str) -> str:
     if path.startswith("/"):
       return path
     return posixpath.join(self.session.workdir, path)
 
+  async def list_calc_scripts(self) -> str:
+    """Return a manifest of Python files under the calc directory."""
+    directory = calc_dir(self.session.workdir)
+    result = await self.session.exec(
+        f"find {directory} -name '*.py' -type f 2>/dev/null | sort || true"
+    )
+    lines = [ln for ln in result["output"].splitlines() if ln.strip()]
+    if not lines:
+      return f"(no .py files under {directory})"
+    return "\n".join(lines)
+
   async def run_tool(self, fn: dict[str, Any]) -> str:
-    name = fn["name"]
+    name, err = normalize_tool_call(fn)
+    if err:
+      return err
+    fn["name"] = name
     try:
-      args = json.loads(fn["arguments"] or "{}")
+      args = json.loads(fn.get("arguments") or "{}")
       if not isinstance(args, dict):
         raise TypeError("not a JSON object")
       fn["arguments"] = json.dumps(args, allow_nan=False)
@@ -139,20 +170,40 @@ class ToolExecutor:
         server, t = self.mcp.mcp[name]
         return clip_mcp(await server.call(t["name"], args))
       if name == "bash":
-        result = await self.session.exec(args["command"])
-        return clip_text(f"exit code {result['exit_code']}\n{result['output']}")
-      if name == "read_file":
+        command = args.get("command")
+        if not command or not str(command).strip():
+          return "error: bash requires non-empty command"
+        command = str(command)
+        result = await self.session.exec(command)
+        cdir = calc_dir(self.session.workdir)
+        prefix = ""
+        if _CALC_CMD.search(command) or cdir in command:
+          self.calc_runs += 1
+          prefix = f"[calc run #{self.calc_runs}] "
+          await self.session.log(f"calc: {command[:300]}")
         return clip_text(
-            (await self.session.read_file(args["path"])).decode(
+            f"{prefix}exit code {result['exit_code']}\n{result['output']}"
+        )
+      if name == "read_file":
+        path = args.get("path")
+        if not path:
+          return "error: read_file requires path"
+        return clip_text(
+            (await self.session.read_file(str(path))).decode(
                 "utf-8", "replace"
             )
         )
       if name == "write_file":
+        if "path" not in args or "content" not in args:
+          return "error: write_file requires path and content"
         size = await self.session.write_file(
             args["path"], args["content"]
         )
         return f"wrote {size} bytes to {args['path']}"
       if name == "edit_file":
+        for key in ("path", "old_text", "new_text"):
+          if key not in args:
+            return f"error: edit_file requires {key}"
         return await self._edit_file(
             args["path"],
             args["old_text"],
