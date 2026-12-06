@@ -159,13 +159,26 @@ async def agent(
 ) -> str:
   nudges, empty_nudges, head, waits = 0, 0, "", iter(config.RETRY_WAITS)
   urgent_sent = False
+  critical_sent = False
+  tool_fail_streak = 0
   tool_list = tools if tools else None
   turn = 0
-  await session.log(f"=== {role} start ===")
+  left0 = session.time_left()
+  clock = f" | ~{int(left0 // 60)}min left" if left0 is not None else ""
+  await session.log(f"=== {role} start{clock} ===")
   while True:
     turn += 1
     left = session.time_left()
     if (
+        left is not None
+        and left < config.TIME_CRITICAL_SEC
+        and not critical_sent
+        and messages[-1:] != [config.TIME_CRITICAL]
+    ):
+      messages.append(dict(config.TIME_CRITICAL))
+      critical_sent = True
+      await session.log(f"{role}: critical time — prioritize deliverables")
+    elif (
         left is not None
         and left < config.TIME_URGENT_SEC
         and not urgent_sent
@@ -288,13 +301,31 @@ async def agent(
       fn = call["function"]
       await session.log(f"{role} t{turn}: {fn['name']} {fn['arguments'][:200]}")
       content = await executor.run_tool(fn)
+      stripped = content.strip()
       if content.startswith("error:"):
-        await session.log(f"{role}: tool error: {content[:160]}")
+        tool_fail_streak += 1
+        content = content + config.TOOL_ERROR_HINT
+        await session.log(f"{role}: tool error: {content[:200]}")
+      elif not stripped or stripped in ("(no content)", "wrote 0 bytes"):
+        tool_fail_streak += 1
+        content = (content or "(empty tool result)") + config.EMPTY_TOOL_HINT
+        await session.log(f"{role}: empty tool result on {fn['name']}")
+      else:
+        tool_fail_streak = 0
       messages.append({
           "role": "tool",
           "tool_call_id": call["id"],
           "content": content + time_footer(session, until),
       })
+    if tool_fail_streak >= 2:
+      messages.append({
+          "role": "user",
+          "content": (
+              "Multiple tool calls failed or returned empty. Re-read paths,"
+              " fix the last error, and retry before continuing."
+          ),
+      })
+      tool_fail_streak = 0
     remaining = session.time_left()
     if remaining is not None and remaining < config.RESERVE_FOR_DONE_SEC:
       await session.log(f"{role}: task clock low ({int(remaining)}s)")

@@ -21,16 +21,27 @@ async def _calc_manifest(session: taskbridge.Session, executor: ToolExecutor) ->
     return f"(could not list calc scripts: {exc})"
 
 
-def _verifier_body(
+async def _calc_log_excerpt(session: taskbridge.Session) -> str:
+  path = prompts.calc_log_path(session.workdir)
+  try:
+    text = (await session.read_file(path)).decode("utf-8", "replace")
+    return text[:8000] if len(text) > 8000 else text
+  except taskbridge.TaskError:
+    return f"(missing {path} — worker should create and maintain it)"
+
+
+def _review_body(
     task: str,
     plan: str,
     summary: str,
     calc_list: str,
+    calc_log: str,
     extra: str = "",
 ) -> str:
   body = (
       f"## Task\n{task}\n\n## Plan\n{plan}\n\n## Engineer summary\n{summary}"
       f"\n\n## Calc scripts on disk\n{calc_list}"
+      f"\n\n## Calculation log (log.md)\n{calc_log}"
   )
   return f"{body}\n\n{extra}" if extra else body
 
@@ -41,15 +52,20 @@ async def solve(session: taskbridge.Session) -> str:
   executor = ToolExecutor(session, mcp if mcp.mcp else None)
   read_executor = ToolExecutor(session, None)
 
+  calc_path = prompts.calc_dir(session.workdir)
   try:
-    await session.exec(f"mkdir -p {prompts.calc_dir(session.workdir)}")
+    await session.exec(f"mkdir -p {calc_path}")
+    await session.write_file(
+        prompts.calc_log_path(session.workdir),
+        prompts.CALC_LOG_HEADER,
+    )
   except taskbridge.TaskError as exc:
-    await session.log(f"calc dir setup skipped: {exc}")
+    await session.log(f"calc dir/log setup skipped: {exc}")
 
   total = session.time_left()
   label, _, _ = prompts.match_discipline(session.instruction)
   await session.log(
-      f"pipeline start | discipline={label} | calc_dir={prompts.calc_dir(session.workdir)}"
+      f"pipeline start | discipline={label} | calc_dir={calc_path}"
       + (f" | task_clock={int(total // 60)}min" if total else "")
   )
 
@@ -63,24 +79,64 @@ async def solve(session: taskbridge.Session) -> str:
   task = session.instruction
   plan = ""
 
+  async def review_context(summary_text: str) -> tuple[str, str, str]:
+    calc_list = await _calc_manifest(session, read_executor)
+    calc_log = await _calc_log_excerpt(session)
+    body = _review_body(task, plan, summary_text, calc_list, calc_log)
+    return body, calc_list, calc_log
+
   async def run_verifier(
       summary_text: str,
       role: str,
       deadline: float,
       extra: str = "",
   ) -> str:
-    calc_list = await _calc_manifest(session, read_executor)
+    body, _, _ = await review_context(summary_text)
     return await agent(
         session,
         conversation_system(
             prompts.verifier_system(session.workdir, "", task),
-            _verifier_body(task, plan, summary_text, calc_list, extra),
+            f"{body}\n\n{extra}" if extra else body,
         ),
         read_only_tools(None),
         deadline,
         read_executor,
         role=role,
     )
+
+  async def run_numerical_verifier(
+      summary_text: str,
+      role: str,
+      deadline: float,
+  ) -> str:
+    body, _, _ = await review_context(summary_text)
+    return await agent(
+        session,
+        conversation_system(
+            prompts.numerical_verifier_system(session.workdir, task),
+            body,
+        ),
+        read_only_tools(None),
+        deadline,
+        read_executor,
+        role=role,
+    )
+
+  async def verify_with_numerical(
+      summary_text: str,
+      role: str,
+      deadline: float,
+      extra: str = "",
+  ) -> str:
+    primary = await run_verifier(summary_text, role, deadline, extra)
+    if not time_for(config.WRAP_UP_SEC * 2):
+      await session.log(f"{role}: skipping numerical pass (low time)")
+      return primary
+    numerical = await run_numerical_verifier(
+        summary_text, f"{role}-numerical", until(config.WRAP_UP_SEC)
+    )
+    await session.log(f"numerical pass: {numerical[:800]}")
+    return prompts.merge_verdicts(primary, numerical)
 
   await session.log("--- stage: planner ---")
   plan = await agent(
@@ -99,7 +155,11 @@ async def solve(session: taskbridge.Session) -> str:
   await session.log("--- stage: worker ---")
   work = conversation_system(
       prompts.worker_system(session.workdir, mcp_blurb, task),
-      f"{task}\n\n## Plan\n{plan}",
+      (
+          f"{task}\n\n## Plan\n{plan}\n\n"
+          f"Calc log path: `{prompts.calc_log_path(session.workdir)}` (already"
+          " created; append after each script run)."
+      ),
   )
   summary = await agent(
       session,
@@ -111,16 +171,31 @@ async def solve(session: taskbridge.Session) -> str:
       role="worker",
   )
 
+  if time_for(until(config.CHECK_SHARE / 2)):
+    await session.log("--- stage: worker self-check ---")
+    work.append({"role": "user", "content": prompts.self_check_user(session.workdir)})
+    summary = (
+        await agent(
+            session,
+            work,
+            worker_tools(mcp if mcp.mcp else None),
+            until(config.CHECK_SHARE / 2),
+            executor,
+            final=True,
+            role="worker-selfcheck",
+        )
+        or summary
+    )
+
   await session.log("--- stage: verifier ---")
-  last_verdict = await run_verifier(
+  last_verdict = await verify_with_numerical(
       summary, "verifier", until(config.CHECK_SHARE / 2)
   )
   await session.log(f"verdict: {last_verdict[:1200]}")
 
-  # Tier 1 must clear before completeness/quality fixes.
   constraint_rounds = 0
   while (
-      prompts.has_constraint_gaps(last_verdict)
+      prompts.has_tier1_gaps(last_verdict)
       and constraint_rounds < config.MAX_CONSTRAINT_FIX_ROUNDS
       and time_for(config.WRAP_UP_SEC)
   ):
@@ -144,7 +219,7 @@ async def solve(session: taskbridge.Session) -> str:
     )
     if not time_for(until(config.CHECK_SHARE / 2)):
       break
-    last_verdict = await run_verifier(
+    last_verdict = await verify_with_numerical(
         summary,
         "verifier-tier1",
         until(config.WRAP_UP_SEC),
@@ -155,7 +230,7 @@ async def solve(session: taskbridge.Session) -> str:
   fixes = 0
   while (
       not prompts.is_verifier_pass(last_verdict)
-      and not prompts.has_constraint_gaps(last_verdict)
+      and not prompts.has_tier1_gaps(last_verdict)
       and fixes < config.MAX_FIX_ROUNDS
       and time_for(config.WRAP_UP_SEC)
   ):
@@ -179,17 +254,17 @@ async def solve(session: taskbridge.Session) -> str:
     )
     if not time_for(until(config.CHECK_SHARE / 2)):
       break
-    last_verdict = await run_verifier(
+    last_verdict = await verify_with_numerical(
         summary, "verifier", until(config.WRAP_UP_SEC)
     )
     await session.log(f"verdict after fix {fixes}: {last_verdict[:1200]}")
 
   if (
       config.CONSTRAINT_RECHECK
-      and prompts.has_constraint_gaps(last_verdict)
+      and prompts.has_tier1_gaps(last_verdict)
       and time_for(config.WRAP_UP_SEC)
   ):
-    last_verdict = await run_verifier(
+    last_verdict = await verify_with_numerical(
         summary,
         "verifier-tier1-final",
         config.WRAP_UP_SEC,
@@ -199,11 +274,11 @@ async def solve(session: taskbridge.Session) -> str:
 
   if time_for(config.WRAP_UP_SEC):
     await session.log("--- stage: summarizer ---")
-    calc_list = await _calc_manifest(session, read_executor)
-    summarizer_input = _verifier_body(task, plan, summary, calc_list)
+    _, calc_list, calc_log = await review_context(summary)
+    summarizer_input = _review_body(task, plan, summary, calc_list, calc_log)
     if last_verdict and not prompts.is_verifier_pass(last_verdict):
       summarizer_input += (
-          "\n\n## Reviewer verdict (report accurately in Status)\n"
+          "\n\n## Reviewer verdict (report in Constraints status)\n"
           f"{last_verdict}"
       )
     final = await agent(

@@ -15,6 +15,8 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
 WRAP_UP_SEC = 240
 RESERVE_FOR_DONE_SEC = 90
 TIME_URGENT_SEC = 600
+# Stronger nudge: stop exploration, ship deliverables.
+TIME_CRITICAL_SEC = 900
 RESULT_CHARS = 20_000
 TOOL_RESULT_CHARS = 30_000
 RETRY_WAITS = (5, 15, 30, 60, 120)
@@ -54,6 +56,21 @@ TIME_URGENT = {
         " step; prioritize hard-constraint checks and skip optional polish."
     ),
 }
+TIME_CRITICAL = {
+    "role": "user",
+    "content": (
+        "Less than fifteen minutes remain. Stop new exploration: write or fix"
+        " required deliverable files, run only essential calc scripts, update"
+        " log.md, then self-check and finish. No optimization."
+    ),
+}
+TOOL_ERROR_HINT = (
+    "\n(hint: read the error, correct the tool call, and retry; do not assume"
+    " success or skip the step.)"
+)
+EMPTY_TOOL_HINT = (
+    "\n(hint: output was empty; verify the path/command and retry.)"
+)
 EMPTY_REPLY = {
     "role": "user",
     "content": (

@@ -117,17 +117,20 @@ WORKER = """Licensed-practice engineer in a Linux container (no internet). Bash 
 **Calculation scripts (mandatory):**
 - For any non-trivial math, create `*.py` under {calc_dir}. No hand-calculated critical numbers in deliverables.
 - Loop: write/edit script → `python3` via bash → read exit code and stdout → fix until exit code 0.
-- After each successful run, keep the stdout in your working notes; your final reply must include a **Calc runs** \
-section listing each script and the key lines from its output that justify deliverable numbers.
+- After **every** script run, append a row to `{calc_log}` (script name, command, exit code, key output lines).
+- Final reply must include **Calc runs** mirroring `log.md`.
 
 **Work order:**
 1. Read task + plan; fix plan if files contradict it.
-2. Tier 1 constraint scripts and checks first — do not optimize until these pass your own review.
-3. Produce deliverables in required paths/formats (use python3 for docx/xlsx/pdf generation).
-4. Re-open deliverables; every critical number must match the latest successful calc output.
+2. Initialize or update `{calc_log}` before the first calc run.
+3. Tier 1 constraint scripts and checks first — do not optimize until these pass your own review.
+4. Produce deliverables in required paths/formats (use python3 for docx/xlsx/pdf generation).
+5. **Self-check (required before finishing):** re-read each deliverable and `{calc_log}`; confirm every plan \
+deliverable exists, critical numbers match the latest script outputs, and units are correct. Fix mismatches before \
+your final reply.
 
-Final reply (no tools): **Deliverables** list, **Calc runs** (script → quoted output snippets), **Key results** with \
-units, and which script produced each number."""
+Final reply (no tools): **Self-check** (pass/fail per deliverable), **Deliverables**, **Calc runs**, **Key results** \
+with units."""
 
 VERIFIER = """Independent engineering checker. Bash starts in {workdir}. Read-only tools. Do not create or change \
 files.{mcp}
@@ -156,15 +159,29 @@ audit above
 
 **Tier 3 — Quality:** traceability, clarity (no optimization nitpicks until Tier 1–2 pass)
 
-Reply format:
+Reply format (use these exact section headers; every gap line must include pipe fields so the worker can act):
+
 - All tiers satisfied: exactly `PASS` (nothing else).
 - Else (omit empty sections):
 CONSTRAINT GAPS:
-1. ...
+1. deliverable=<path or n/a> | check=<requirement> | found=<observed> | required=<per task/code> | fix=<specific action>
 COMPLETENESS GAPS:
-1. ...
+1. deliverable=<path> | missing=<what> | fix=<specific action>
 QUALITY GAPS:
-1. ..."""
+1. item=<what> | fix=<specific action>"""
+
+NUMERICAL_VERIFIER = """Numerical consistency checker. Bash starts in {workdir}. Read-only tools.{mcp}
+
+Read `{calc_log}` if present. Re-run critical `python3` scripts under {calc_dir}. Compare:
+
+- Units on every compared quantity (convert if needed; flag mixed US/SI)
+- Significant figures / rounding vs task expectations (do not over-precision hand-wavy numbers)
+- Intermediate results: script stdout → summary → deliverable must chain consistently
+- Task pass/fail limits applied to the correct quantity
+
+Reply with exactly `PASS` or (numbered):
+NUMERICAL GAPS:
+1. quantity=<name> | deliverable=<path> | script=<path or n/a> | found=<value+unit> | expected=<value/limit+unit> | fix=<specific action>"""
 
 SUMMARIZER = """Final message for an LLM rubric judge. Bash starts in {workdir}. Read-only tools; do not modify files.{mcp}
 
@@ -176,11 +193,14 @@ exactly these headings:
 ## Status
 One line: ready for grading / partial / blocked — and why.
 
+## Constraints status
+| constraint (from task/plan) | status PASS/FAIL | evidence (file, script, or value) |
+
+## Key calculations
+| quantity | value | unit | source script | deliverable | vs limit |
+
 ## Deliverables
 | path | format | purpose |
-
-## Key results
-Bullets with units; explicit PASS/FAIL vs task limits.
 
 ## Calculation traceability
 | script | command | key output lines | used in deliverable |
@@ -199,6 +219,19 @@ Be complete and honest; note open CONSTRAINT GAPS from review if any. No unsuppo
 
 def calc_dir(workdir: str) -> str:
   return f"{workdir}/_work/calcs"
+
+
+def calc_log_path(workdir: str) -> str:
+  return f"{calc_dir(workdir)}/log.md"
+
+
+CALC_LOG_HEADER = """# Calculation log
+
+Append one row per script run (worker maintains this file).
+
+| # | script | command | exit | key outputs |
+|---|--------|---------|------|-------------|
+"""
 
 
 def match_discipline(instruction: str) -> tuple[str, str, str]:
@@ -232,6 +265,7 @@ def _ctx(workdir: str, mcp: str, instruction: str) -> dict[str, str]:
   return {
       "workdir": workdir,
       "calc_dir": calc,
+      "calc_log": calc_log_path(workdir),
       "mcp": mcp,
       "engineering_base": ENGINEERING_BASE.format(calc_dir=calc),
       "constraints_rule": CONSTRAINTS_RULE,
@@ -257,48 +291,114 @@ def summarizer_system(workdir: str, mcp: str, instruction: str) -> str:
   return SUMMARIZER.format(**ctx)
 
 
+def numerical_verifier_system(workdir: str, instruction: str) -> str:
+  return NUMERICAL_VERIFIER.format(**_ctx(workdir, "", instruction))
+
+
 def tier1_verifier_user_suffix() -> str:
   return (
       "Tier 1 audit only: re-run all Python scripts under the calc folder, apply"
       " discipline failure checks, and reply PASS or CONSTRAINT GAPS (numbered)."
-      " Ignore completeness and quality unless they affect safety or code"
-      " compliance."
+      " Run the numerical consistency rules on units and script→deliverable"
+      " values; add NUMERICAL GAPS if needed. Ignore completeness and quality"
+      " unless they affect safety or code compliance."
   )
+
+
+SELF_CHECK_USER = """Before verification, run the mandatory **self-check** now (use tools):
+
+1. Read `{calc_log}` and confirm each script row has exit code 0 and plausible outputs.
+2. Re-read every deliverable file from the plan; for each critical number, trace it to a calc script output.
+3. Fix any mismatch (files, scripts, or log rows) before you answer.
+
+Reply without tools using:
+**Self-check** — table: deliverable | pass/fail | notes
+Then **Deliverables**, **Calc runs**, **Key results** (with units)."""
+
+
+def _section_has_items(verdict: str, header: str) -> bool:
+  upper = verdict.upper()
+  key = f"{header.upper()}:"
+  if key not in upper:
+    return False
+  tail = upper.split(key, 1)[1]
+  for other in (
+      "CONSTRAINT GAPS:",
+      "COMPLETENESS GAPS:",
+      "QUALITY GAPS:",
+      "NUMERICAL GAPS:",
+  ):
+    if other != key and other in tail:
+      tail = tail.split(other, 1)[0]
+  return bool(re.search(r"\n\s*1\.|^\s*1\.", tail.strip(), re.M))
 
 
 def is_verifier_pass(verdict: str) -> bool:
   text = verdict.strip()
   if not text:
     return False
+  if _section_has_items(text, "CONSTRAINT GAPS"):
+    return False
+  if _section_has_items(text, "NUMERICAL GAPS"):
+    return False
+  if _section_has_items(text, "COMPLETENESS GAPS"):
+    return False
   normalized = text.strip("*_. \r\n\t").upper()
-  return normalized == "PASS"
+  if normalized == "PASS":
+    return True
+  # PASS only if no numbered gaps in any section.
+  if _section_has_items(text, "QUALITY GAPS"):
+    return False
+  return normalized.startswith("PASS") and not re.search(
+      r"GAPS:\s*\n\s*1\.", text, re.I
+  )
 
 
 def has_constraint_gaps(verdict: str) -> bool:
-  if not verdict:
-    return False
-  upper = verdict.upper()
-  if "CONSTRAINT GAPS:" not in upper:
-    return False
-  tail = upper.split("CONSTRAINT GAPS:", 1)[1].split("COMPLETENESS GAPS:", 1)[0]
-  return bool(re.search(r"\n\s*1\.|^\s*1\.", tail.strip(), re.M))
+  return _section_has_items(verdict, "CONSTRAINT GAPS")
+
+
+def has_numerical_gaps(verdict: str) -> bool:
+  return _section_has_items(verdict, "NUMERICAL GAPS")
+
+
+def has_tier1_gaps(verdict: str) -> bool:
+  """Hard constraints or numerical consistency — block completeness-only fixes."""
+  return has_constraint_gaps(verdict) or has_numerical_gaps(verdict)
+
+
+def merge_verdicts(primary: str, numerical: str) -> str:
+  """Combine standard and numerical verifier outputs."""
+  if is_verifier_pass(primary) and is_verifier_pass(numerical):
+    return "PASS"
+  if is_verifier_pass(numerical):
+    return primary.strip()
+  if is_verifier_pass(primary):
+    return numerical.strip()
+  parts = [primary.strip(), numerical.strip()]
+  return "\n\n".join(p for p in parts if p and p.upper() != "PASS")
 
 
 def constraint_only_fix_message(verdict: str) -> str:
+  scope = "CONSTRAINT and NUMERICAL GAPS" if has_numerical_gaps(verdict) else "CONSTRAINT GAPS"
   return (
-      "STOP: Tier 1 hard-constraint failures must be fixed before any completeness,"
-      " polish, or optimization. Do not work on COMPLETENESS or QUALITY gaps yet.\n\n"
+      f"STOP: Fix {scope} before completeness, polish, or optimization. Apply each"
+      " line's `fix=` action exactly.\n\n"
       f"{verdict}\n\n"
-      "Actions: fix CONSTRAINT GAPS only; update scripts in the calc folder; run"
-      " each with python3 until exit code 0; paste outputs in your summary under"
-      " **Calc runs**; then reply with updated paths and results."
+      "Update calc scripts, re-run until exit 0, append rows to log.md, reconcile"
+      " deliverables, then reply with **Self-check** and **Calc runs**."
   )
+
+
+def self_check_user(workdir: str) -> str:
+  return SELF_CHECK_USER.format(calc_log=calc_log_path(workdir))
 
 
 def general_fix_message(verdict: str) -> str:
   return (
-      "Reviewer report (address in tier order):\n"
+      "Reviewer report — apply each line's `fix=` action in order (Tier 1 and"
+      " NUMERICAL before COMPLETENESS/QUALITY):\n"
       f"{verdict}\n\n"
-      "Re-run all calc scripts after edits. Final reply must include **Calc runs**"
-      " with script output snippets and **Key results** with units."
+      "Update scripts, append `log.md`, re-run python3 until exit 0, reconcile"
+      " deliverables, then **Self-check** + **Calc runs** + **Key results**."
   )

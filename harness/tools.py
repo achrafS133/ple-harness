@@ -188,11 +188,12 @@ class ToolExecutor:
         path = args.get("path")
         if not path:
           return "error: read_file requires path"
-        return clip_text(
-            (await self.session.read_file(str(path))).decode(
-                "utf-8", "replace"
-            )
+        raw = (await self.session.read_file(str(path))).decode(
+            "utf-8", "replace"
         )
+        if not raw.strip():
+          return f"error: file is empty or unreadable at {path}"
+        return clip_text(raw)
       if name == "write_file":
         if "path" not in args or "content" not in args:
           return "error: write_file requires path and content"
