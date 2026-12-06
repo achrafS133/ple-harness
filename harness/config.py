@@ -13,6 +13,10 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
 )
 
 WRAP_UP_SEC = 240
+# Stop starting long work when this many seconds remain on the task clock.
+RESERVE_FOR_DONE_SEC = 90
+# When remaining time drops below this, nudge the model to wrap the current step.
+TIME_URGENT_SEC = 600
 RESULT_CHARS = 20_000
 TOOL_RESULT_CHARS = 30_000
 RETRY_WAITS = (5, 15, 30, 60, 120)
@@ -30,13 +34,24 @@ PLAN_SHARE = 0.1
 CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
 MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "2"))
+# Extra verifier pass focused on Tier 1 only when time allows.
+CONSTRAINT_RECHECK = True
 
-# MCP: expose tools directly when the JSON fits; otherwise use mcp_find/mcp_call.
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
-BASE_TOOL_COUNT = 4  # bash, read_file, write_file, edit_file
+BASE_TOOL_COUNT = 4
 
 WRAP_UP = {
     "role": "user",
-    "content": "Time is up for this step. Stop and reply with your answer.",
+    "content": (
+        "Time is up for this step. Stop tool use and reply with your best"
+        " complete answer now."
+    ),
+}
+TIME_URGENT = {
+    "role": "user",
+    "content": (
+        "Less than ten minutes remain on the task clock. Finish the current"
+        " step; prioritize hard-constraint checks and skip optional polish."
+    ),
 }

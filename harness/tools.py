@@ -33,7 +33,8 @@ def tool(name: str, description: str, **params: str) -> dict[str, Any]:
 READ_ONLY_TOOLS = [
     tool(
         "bash",
-        "Run a bash command (120 s limit) and return its exit code and output.",
+        "Run bash in the task container (default 120 s). Use for python3 calc"
+        " scripts, tests, and file inspection. Returns exit code and output.",
         command="string",
     ),
     tool("read_file", "Read a text file.", path="string"),
