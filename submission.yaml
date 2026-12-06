@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: my-ple-harness
-model_api: openai-compatible/gpt-oss-120b
+model_api: google-cloud/claude-opus-5-5
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
