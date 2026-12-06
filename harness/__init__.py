@@ -1,0 +1,1 @@
+# Multi-role PLE harness: planner, worker, verifier, summarizer.
