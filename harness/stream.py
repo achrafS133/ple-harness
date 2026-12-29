@@ -105,17 +105,64 @@ def is_bad_request(exc: BaseException) -> bool:
   return status_code(exc) == 400
 
 
-_DAILY_QUOTA_RE = re.compile(
-    r"daily|per[- ]day|quota|resource.?exhausted|exceeded your current",
+_DAILY_QUOTA_RE = re.compile(r"PerDay|\bdaily\b|per[- ]day", re.I)
+_RETRY_DELAY_RE = re.compile(
+    r"""(?:retryDelay|Retry-After|retry[-_ ]after)["']?\s*[:=]\s*["']?"""
+    r"""(\d+(?:\.\d+)?)\s*s?""",
     re.I,
 )
+_DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)s$", re.I)
 
 
-def is_daily_quota(exc: BaseException) -> bool:
+def retry_delay_seconds(exc: BaseException) -> float | None:
+  """Parse Retry-After, RetryInfo, or retryDelay from a 429 response."""
+  response = getattr(exc, "response", None)
+  headers = getattr(response, "headers", None) or {}
+  raw_header = None
+  if hasattr(headers, "get"):
+    raw_header = headers.get("Retry-After") or headers.get("retry-after")
+  if raw_header:
+    text = str(raw_header).strip()
+    try:
+      return max(0.0, float(text))
+    except ValueError:
+      match = _DURATION_RE.match(text)
+      if match:
+        return float(match.group(1))
+      try:
+        from email.utils import parsedate_to_datetime
+        import time
+
+        when = parsedate_to_datetime(text)
+        if when is not None:
+          return max(0.0, when.timestamp() - time.time())
+      except (TypeError, ValueError, OverflowError):
+        pass
+  blob = error_payload(exc)
+  match = _RETRY_DELAY_RE.search(blob)
+  if match:
+    return float(match.group(1))
+  body = getattr(exc, "body", None)
+  if body is not None:
+    match = _RETRY_DELAY_RE.search(json.dumps(body, default=str))
+    if match:
+      return float(match.group(1))
+  return None
+
+
+def is_daily_quota(exc: BaseException, remaining_time: float | None = None) -> bool:
+  """Daily quota only for PerDay/daily text, or a retry delay past remaining time."""
   if status_code(exc) != 429:
     return False
   text = f"{error_payload(exc)} {exc}"
-  return bool(_DAILY_QUOTA_RE.search(text))
+  if _DAILY_QUOTA_RE.search(text):
+    return True
+  delay = retry_delay_seconds(exc)
+  return (
+      delay is not None
+      and remaining_time is not None
+      and delay > remaining_time
+  )
 
 
 def is_retryable(exc: BaseException) -> bool:

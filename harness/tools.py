@@ -102,12 +102,43 @@ def detect_image_mime(data: bytes, path: str) -> str | None:
   return _IMAGE_EXTS.get(ext)
 
 
+_PLANNER_WRITE_RE = re.compile(
+    r"(^|[;&|]\s*|\s)(rm|mv|cp|chmod|chown|truncate|tee|dd|install|mkdir|touch)\b"
+    r"|(?<![0-9>/])>{1,2}(?!\s*/dev/null)",
+    re.I,
+)
+_PY_WRITE_RE = re.compile(
+    r"open\s*\([^)]*['\"]w|write_text|write_bytes|\.write\s*\(|Path\([^)]*\)\.write",
+    re.I,
+)
+_PY_SCRIPT_RE = re.compile(
+    r"\bpython3?\b(?:\s+-[^\s]+)*\s+(?!-c\b)(?:[^\s;|&]*[/\\])?[^\s;|&]+\.py\b",
+    re.I,
+)
+_SED_INPLACE_RE = re.compile(
+    r"(?:^|\s)(?:-[A-Za-z]*i[A-Za-z.]*|--in-place)\b",
+    re.I,
+)
+
+
+def _sed_writes_in_place(command: str) -> bool:
+  for match in re.finditer(r"\bsed\b([^;|&]*)", command, re.I):
+    if _SED_INPLACE_RE.search(match.group(1) or ""):
+      return True
+  return False
+
+
 def planner_bash_error(command: str) -> str:
-  """Reject planner bash that writes files or creates deliverables."""
+  """Reject planner bash writes; allow read-only redirects and python3 -c reads."""
   text = command.strip()
   if not text:
     return "error: bash requires non-empty command"
-  if _AUDIT_WRITE_RE.search(text):
+  if (
+      _PLANNER_WRITE_RE.search(text)
+      or _PY_WRITE_RE.search(text)
+      or _PY_SCRIPT_RE.search(text)
+      or _sed_writes_in_place(text)
+  ):
     return "error: planner bash may inspect files only; do not create or write files"
   return ""
 
@@ -210,10 +241,14 @@ class ToolExecutor:
       read_only_only: bool = False,
       audit_only: bool = False,
       planner_only: bool = False,
+      measure_only: bool = False,
   ):
     self.session = session
     self.mcp = mcp
-    self.read_only_only = read_only_only or audit_only or planner_only
+    self.measure_only = measure_only
+    self.read_only_only = (
+        (read_only_only or audit_only or planner_only) and not measure_only
+    )
     self.audit_only = audit_only
     self.planner_only = planner_only
     self.calc_runs = 0
@@ -368,6 +403,14 @@ class ToolExecutor:
       if name == "write_file":
         if "path" not in args or "content" not in args:
           return "error: write_file requires path and content"
+        if self.measure_only:
+          dest = self._path(str(args["path"]))
+          allowed = posixpath.join(self.session.workdir, "_work", "constraints")
+          if not dest.startswith(allowed + "/") and dest != allowed:
+            return (
+                "error: verifier may write only the constraint measurement"
+                f" script under {allowed}"
+            )
         size = await self.session.write_file(
             args["path"], args["content"]
         )
@@ -414,6 +457,20 @@ def worker_tools(mcp: MCPBridge | None) -> list[dict[str, Any]]:
   tools = list(WORKER_BASE_TOOLS)
   if mcp:
     tools.extend(mcp.worker_tool_defs())
+  return tools
+
+
+def verifier_tools(mcp: MCPBridge | None) -> list[dict[str, Any]]:
+  tools = list(READ_ONLY_TOOLS) + [
+      tool(
+          "write_file",
+          "Write the constraint measurement script under _work/constraints/.",
+          path="string",
+          content="string",
+      ),
+  ]
+  if mcp:
+    tools.extend(mcp.read_only_tool_defs())
   return tools
 
 

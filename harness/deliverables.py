@@ -485,6 +485,34 @@ def _check_csv(path: str) -> list[dict[str, str]]:
   return issues
 
 
+def strip_ifc_strings_and_comments(text: str) -> str:
+  """Remove IFC quoted strings and /* comments */ before syntax scans."""
+  out: list[str] = []
+  i = 0
+  n = len(text)
+  while i < n:
+    if text.startswith("/*", i):
+      end = text.find("*/", i + 2)
+      i = n if end < 0 else end + 2
+      out.append(" ")
+      continue
+    if text[i] == "'":
+      i += 1
+      while i < n:
+        if text[i] == "'" and i + 1 < n and text[i + 1] == "'":
+          i += 2
+          continue
+        if text[i] == "'":
+          i += 1
+          break
+        i += 1
+      out.append("''")
+      continue
+    out.append(text[i])
+    i += 1
+  return "".join(out)
+
+
 def _ifc_syntax_issues(path: str, text: str) -> list[dict[str, str]]:
   issues: list[dict[str, str]] = []
   header = text.lstrip()[:80].upper()
@@ -492,10 +520,11 @@ def _ifc_syntax_issues(path: str, text: str) -> list[dict[str, str]]:
     issues.append(_issue(path, "missing ISO-10303-21 IFC header", "write a valid IFC STEP file"))
   if "HEADER;" not in text.upper() or "DATA;" not in text.upper():
     issues.append(_issue(path, "IFC HEADER/DATA sections missing", "emit HEADER and DATA sections"))
-  defined = re.findall(r"#(\d+)\s*=", text)
+  scanned = strip_ifc_strings_and_comments(text)
+  defined = re.findall(r"#(\d+)\s*=", scanned)
   if not defined:
     issues.append(_issue(path, "IFC contains no entities", "add IFC entities for the model"))
-  malformed = re.findall(r"(?<![0-9.])\d+\.\d*\.(?![0-9])", text)
+  malformed = re.findall(r"(?<![0-9.])\d+\.\d*\.(?![0-9])", scanned)
   if malformed:
     issues.append(_issue(
         path,
@@ -514,7 +543,7 @@ def _ifc_syntax_issues(path: str, text: str) -> list[dict[str, str]]:
         f"IFC duplicate id #{dupes[0]}",
         "give every entity a unique #id",
     ))
-  referenced = set(re.findall(r"#(\d+)", text))
+  referenced = set(re.findall(r"#(\d+)", scanned))
   missing = sorted(referenced - set(defined), key=lambda item: int(item))
   if missing:
     issues.append(_issue(
@@ -848,10 +877,34 @@ def check_one(path):
         upper = text.upper()
         if "HEADER;" not in upper or "DATA;" not in upper:
             issues.append(issue(path, "IFC HEADER/DATA sections missing", "emit HEADER and DATA sections"))
-        defined = re.findall(r"#(\d+)\s*=", text)
+        scanned = []
+        i = 0
+        n = len(text)
+        while i < n:
+            if text.startswith("/*", i):
+                end = text.find("*/", i + 2)
+                i = n if end < 0 else end + 2
+                scanned.append(" ")
+                continue
+            if text[i] == "'":
+                i += 1
+                while i < n:
+                    if text[i] == "'" and i + 1 < n and text[i + 1] == "'":
+                        i += 2
+                        continue
+                    if text[i] == "'":
+                        i += 1
+                        break
+                    i += 1
+                scanned.append("''")
+                continue
+            scanned.append(text[i])
+            i += 1
+        scanned = "".join(scanned)
+        defined = re.findall(r"#(\d+)\s*=", scanned)
         if not defined:
             issues.append(issue(path, "IFC contains no entities", "add IFC entities for the model"))
-        malformed = re.findall(r"(?<![0-9.])\d+\.\d*\.(?![0-9])", text)
+        malformed = re.findall(r"(?<![0-9.])\d+\.\d*\.(?![0-9])", scanned)
         if malformed:
             issues.append(issue(path, "IFC malformed number %s" % malformed[0], "rewrite numeric literals without a trailing extra decimal point"))
         seen = set()
@@ -862,7 +915,7 @@ def check_one(path):
             seen.add(ident)
         if dupes:
             issues.append(issue(path, "IFC duplicate id #%s" % dupes[0], "give every entity a unique #id"))
-        missing = sorted(set(re.findall(r"#(\d+)", text)) - set(defined), key=lambda item: int(item))
+        missing = sorted(set(re.findall(r"#(\d+)", scanned)) - set(defined), key=lambda item: int(item))
         if missing:
             issues.append(issue(path, "IFC undefined reference #%s" % missing[0], "define every referenced #id in the DATA section"))
         try:

@@ -1,10 +1,11 @@
 # Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Re-open final deliverables and check task hard constraints against file values."""
+"""Re-open final deliverables and list hard constraints as unverified until measured."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import zipfile
@@ -16,19 +17,15 @@ _HARD_RE = re.compile(
     r"clearance|intersect(?:ion|s)?|overlap|clash)\b[^.!?\n]*)",
     re.I,
 )
-_NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
-_UPPER_RE = re.compile(
-    r"\b(?:shall not|must not|at most|maximum|no more than|not exceed|cannot exceed)\b",
+_TEXT_OUT_RE = re.compile(r"\b[\w./-]+\.(?:txt|md)\b", re.I)
+_CONTENT_GIVEN_RE = re.compile(
+    r"\b(?:with the (?:word|text|content)|containing the (?:word|text)|"
+    r"that says|whose content is)\b",
     re.I,
 )
-_LOWER_RE = re.compile(
-    r"\b(?:at least|minimum|no less than)\b",
-    re.I,
-)
-_GEOM_RE = re.compile(r"\b(?:intersect(?:ion|s)?|overlap|clash|clearance)\b", re.I)
-_TRIVIAL_HARD_RE = re.compile(
-    r"\b(calculat|comput|simulat|optimiz|constraint|shall|must not|intersect|"
-    r"clash|clearance|mesh|iteration|finite[- ]element)\w*\b",
+_NONTRIVIAL_RE = re.compile(
+    r"\b(review|design|memo|calculat\w*|input|provided|drawing|workbook|"
+    r"spreadsheet|ifc|xlsx|pdf|docx|brief)\b",
     re.I,
 )
 
@@ -43,15 +40,16 @@ def extract_hard_constraints(task: str) -> list[str]:
 
 
 def is_trivial_task(instruction: str, deliverable_count: int = 0) -> bool:
-  """Skip extra model stages only for short tasks without hard-constraint language."""
+  """Trivial only when the task asks for one simple text file with given content."""
   text = instruction or ""
-  if len(text) > 1200:
+  if deliverable_count > 1:
     return False
-  if deliverable_count > 2:
+  if _NONTRIVIAL_RE.search(text):
     return False
-  if _TRIVIAL_HARD_RE.search(text):
+  outputs = _TEXT_OUT_RE.findall(text)
+  if len(set(outputs)) != 1:
     return False
-  return True
+  return bool(_CONTENT_GIVEN_RE.search(text))
 
 
 def _read_text(path: str) -> str:
@@ -77,177 +75,166 @@ def reopen_deliverable(path: str) -> dict[str, Any]:
       "path": path,
       "exists": os.path.isfile(path),
       "text": "",
-      "numbers": [],
-      "geometry": "unavailable",
   }
   if not record["exists"]:
     return record
   try:
-    text = _read_text(path)
+    record["text"] = _read_text(path)
   except OSError:
     return record
-  record["text"] = text
-  record["numbers"] = [float(tok) for tok in _NUM_RE.findall(text)]
-  if path.lower().endswith(".ifc"):
-    record["geometry"] = _ifc_geometry_status(path)
   return record
 
 
-def _ifc_geometry_status(path: str) -> str:
-  try:
-    import ifcopenshell
-    import ifcopenshell.geom
-  except ImportError:
-    return "unavailable"
-  try:
-    model = ifcopenshell.open(path)
-    settings = ifcopenshell.geom.settings()
-    boxes = []
-    for product in model.by_type("IfcProduct"):
-      if not getattr(product, "Representation", None):
+_BRIEF_PATH_RE = re.compile(
+    r"(?:^|[\s`\"'(])((?:[\w.-]+/)*[\w.-]+\.(?:txt|md|csv|json))",
+    re.I,
+)
+
+
+def task_with_briefs(task: str, workdir: str = "") -> str:
+  """Append readable brief/input files named in the task."""
+  chunks = [task or ""]
+  seen: set[str] = set()
+  for match in _BRIEF_PATH_RE.finditer(task or ""):
+    raw = match.group(1)
+    candidates = [raw]
+    if workdir and not os.path.isabs(raw):
+      candidates.append(os.path.join(workdir, raw))
+    for path in candidates:
+      if path in seen or not os.path.isfile(path):
         continue
-      shape = ifcopenshell.geom.create_shape(settings, product)
-      verts = list(getattr(shape.geometry, "verts", []) or [])
-      if len(verts) < 3:
+      seen.add(path)
+      try:
+        chunks.append(reopen_deliverable(path).get("text") or "")
+      except OSError:
         continue
-      xs, ys, zs = verts[0::3], verts[1::3], verts[2::3]
-      boxes.append((min(xs), min(ys), min(zs), max(xs), max(ys), max(zs), product.id()))
-    return boxes
-  except Exception:
-    return "error"
+  return "\n".join(chunk for chunk in chunks if chunk)
 
 
-def _boxes_intersect(a: tuple, b: tuple) -> bool:
-  return not (
-      a[3] < b[0] or b[3] < a[0]
-      or a[4] < b[1] or b[4] < a[1]
-      or a[5] < b[2] or b[5] < a[2]
-  )
+def check_hard_constraints(
+    task: str,
+    paths: list[str],
+    workdir: str = "",
+) -> dict[str, Any]:
+  """Re-open deliverables and mark every hard constraint unverified.
 
-
-def _geometry_intersection_status(files: dict[str, dict[str, Any]]) -> str:
-  boxes: list[tuple] = []
-  saw_ifc = False
-  for record in files.values():
-    geom = record.get("geometry")
-    if geom == "unavailable":
-      if str(record.get("path") or "").lower().endswith(".ifc"):
-        return "unverified"
-      continue
-    if geom == "error":
-      return "unverified"
-    if isinstance(geom, list):
-      saw_ifc = True
-      boxes.extend(geom)
-  if not saw_ifc:
-    return "unverified"
-  for i, left in enumerate(boxes):
-    for right in boxes[i + 1 :]:
-      if left[6] != right[6] and _boxes_intersect(left, right):
-        return "fail"
-  return "pass"
-
-
-def _constraint_limit(constraint: str) -> tuple[str, float] | None:
-  nums = [float(tok) for tok in _NUM_RE.findall(constraint)]
-  if not nums:
-    return None
-  limit = nums[-1]
-  if _UPPER_RE.search(constraint):
-    return "upper", limit
-  if _LOWER_RE.search(constraint):
-    return "lower", limit
-  return None
-
-
-def _values_for_constraint(constraint: str, files: dict[str, dict[str, Any]]) -> list[float]:
-  values: list[float] = []
-  words = [
-      tok.lower()
-      for tok in re.findall(r"[A-Za-z]{4,}", constraint)
-      if tok.lower() not in {
-          "must", "shall", "least", "most", "minimum", "maximum", "more",
-          "than", "less", "exceed", "cannot", "with", "from", "that", "this",
-          "have", "been", "will", "into", "onto",
+  This module never scores pass or fail. Measurement belongs to the verifier
+  script that reads the reopened files.
+  """
+  files = {path: reopen_deliverable(path) for path in paths if path}
+  source = task_with_briefs(task, workdir)
+  results = [
+      {
+          "constraint": constraint,
+          "status": "unverified",
+          "evidence": "not measured from the reopened deliverable",
       }
+      for constraint in extract_hard_constraints(source)
   ]
-  all_numbers: list[float] = []
-  for record in files.values():
-    text = str(record.get("text") or "")
-    all_numbers.extend(float(n) for n in record.get("numbers") or [])
-    for line in text.splitlines():
-      lower = line.lower()
-      if words and not any(word in lower for word in words):
-        continue
-      values.extend(float(tok) for tok in _NUM_RE.findall(line))
-  if values:
-    return values
-  if len(all_numbers) == 1:
-    return all_numbers
-  return []
-
-
-def evaluate_constraint(
-    constraint: str,
-    files: dict[str, dict[str, Any]],
-) -> dict[str, str]:
-  if _GEOM_RE.search(constraint):
-    status = _geometry_intersection_status(files)
-    return {
-        "constraint": constraint,
-        "status": status,
-        "evidence": (
-            "geometric intersection check"
-            if status != "unverified"
-            else "geometry could not be rebuilt from the deliverable"
-        ),
-    }
-  limit = _constraint_limit(constraint)
-  values = _values_for_constraint(constraint, files)
-  if limit is None or not values:
-    return {
-        "constraint": constraint,
-        "status": "unverified",
-        "evidence": "no comparable value was read from the reopened deliverable",
-    }
-  kind, bound = limit
-  if kind == "upper":
-    failed = [value for value in values if value > bound]
-    return {
-        "constraint": constraint,
-        "status": "fail" if failed else "pass",
-        "evidence": f"limit<={bound}; values={values[:8]}",
-    }
-  failed = [value for value in values if value < bound]
   return {
-      "constraint": constraint,
-      "status": "fail" if failed else "pass",
-      "evidence": f"limit>={bound}; values={values[:8]}",
+      "ok": False if results else True,
+      "status": "unverified" if results else "none",
+      "checked": list(files),
+      "results": results,
+      "unverified": results,
+      "failures": [],
   }
 
 
-def check_hard_constraints(task: str, paths: list[str]) -> dict[str, Any]:
-  """Re-open every deliverable and score each hard constraint as pass/fail/unverified."""
-  files = {path: reopen_deliverable(path) for path in paths if path}
-  results = [
-      evaluate_constraint(constraint, files)
-      for constraint in extract_hard_constraints(task)
-  ]
+def parse_measure_payload(text: str) -> Any:
+  """Parse measure.py JSON, including pretty-printed multi-line output."""
+  blob = (text or "").strip()
+  if not blob:
+    raise ValueError("empty measure.py output")
+  try:
+    return json.loads(blob)
+  except json.JSONDecodeError:
+    starts = [idx for idx in (blob.find("{"), blob.find("[")) if idx >= 0]
+    if not starts:
+      raise
+    return json.loads(blob[min(starts) :])
+
+
+def _normalize_measurement(row: dict[str, Any]) -> dict[str, Any] | None:
+  constraint = str(row.get("constraint") or "").strip()
+  if not constraint:
+    return None
+  status = str(row.get("status") or "unverified").lower()
+  if status not in {"pass", "fail", "unverified"}:
+    status = "unverified"
+  return {
+      "constraint": constraint,
+      "status": status,
+      "evidence": str(row.get("evidence") or "measured from the reopened deliverable"),
+  }
+
+
+def merge_measurements(
+    report: dict[str, Any],
+    measurements: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+  """Keep every measure.py row. Extracted sentences are only a leftover checklist."""
+  results: list[dict[str, Any]] = []
+  measured_keys: set[str] = set()
+  for row in measurements or []:
+    if not isinstance(row, dict):
+      continue
+    normalized = _normalize_measurement(row)
+    if not normalized:
+      continue
+    results.append(normalized)
+    measured_keys.add(normalized["constraint"])
+  for row in report.get("results") or []:
+    key = str(row.get("constraint") or "")
+    if key and key not in measured_keys:
+      results.append({
+          "constraint": key,
+          "status": "unverified",
+          "evidence": "not measured from the reopened deliverable",
+      })
   failed = [row for row in results if row["status"] == "fail"]
   unverified = [row for row in results if row["status"] == "unverified"]
   if failed:
     status = "fail"
   elif unverified:
     status = "unverified"
+  elif results:
+    status = "measured"
   else:
-    status = "pass"
+    status = "none"
   return {
-      "ok": status == "pass",
+      "ok": status in {"measured", "none"} and not failed and not unverified,
       "status": status,
-      "checked": list(files),
+      "checked": report.get("checked") or [],
       "results": results,
       "unverified": unverified,
       "failures": failed,
+  }
+
+
+def unverified_report(reason: str, report: dict[str, Any] | None = None) -> dict[str, Any]:
+  """Mark constraints unverified after a measurement script crash or parse error."""
+  base = dict(report or {})
+  results = []
+  for row in base.get("results") or []:
+    results.append({
+        "constraint": str(row.get("constraint") or "hard constraints from the task"),
+        "status": "unverified",
+        "evidence": reason,
+    })
+  if not results:
+    results = [{
+        "constraint": "hard constraints from the task",
+        "status": "unverified",
+        "evidence": reason,
+    }]
+  return {
+      "ok": False,
+      "status": "unverified",
+      "checked": base.get("checked") or [],
+      "results": results,
+      "unverified": results,
+      "failures": [],
   }
 
 
@@ -260,13 +247,29 @@ def constraint_report_text(report: dict[str, Any]) -> str:
   return "\n".join(lines)
 
 
+def constraint_gaps_block(report: dict[str, Any]) -> str:
+  """Numbered CONSTRAINT GAPS for measured failures only."""
+  failures = report.get("failures") or []
+  if not failures:
+    return ""
+  lines = ["CONSTRAINT GAPS:"]
+  for index, row in enumerate(failures, start=1):
+    lines.append(
+        f"{index}. deliverable=n/a | check={row.get('constraint')} |"
+        f" found={row.get('evidence')} | required=per task |"
+        " fix=correct the deliverable so the measured constraint holds"
+    )
+  return "\n".join(lines)
+
+
 def main() -> None:
   import json
   import sys
 
   task = open(sys.argv[1], encoding="utf-8").read()
   paths = json.load(open(sys.argv[2], encoding="utf-8"))
-  json.dump(check_hard_constraints(task, list(paths)), sys.stdout)
+  workdir = sys.argv[3] if len(sys.argv) > 3 else ""
+  json.dump(check_hard_constraints(task, list(paths), workdir), sys.stdout)
 
 
 if __name__ == "__main__":

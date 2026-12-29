@@ -22,6 +22,7 @@ from harness.stream import (
     is_retryable,
     jittered_wait,
     read_stream,
+    retry_delay_seconds,
 )
 from harness.tools import ToolExecutor
 
@@ -195,14 +196,15 @@ async def recover(
     if is_bad_request(exc):
       await session.log(f"model bad request (not retrying): {error_payload(exc)}")
       return False
-    if is_daily_quota(exc):
+    left = session.time_left()
+    server_delay = retry_delay_seconds(exc)
+    if is_daily_quota(exc, left):
       await session.log("quota exhausted")
       return False
     wait = next(waits, None)
     if wait is None or not is_retryable(exc):
       return False
-    delay = jittered_wait(wait)
-    left = session.time_left()
+    delay = server_delay if server_delay is not None else jittered_wait(wait)
     if left is not None and delay > left:
       await session.log("quota exhausted")
       return False
@@ -417,6 +419,7 @@ async def agent(
     final: bool = False,
     role: str = "agent",
     max_turns: int | None = None,
+    last_turn_prompt: str = "",
 ) -> str:
   nudges, empty_nudges, head, waits = 0, 0, "", iter(config.RETRY_WAITS)
   urgent_sent = False
@@ -470,14 +473,21 @@ async def agent(
       messages.append(dict(config.TIME_URGENT))
       urgent_sent = True
     wrap_up = left is not None and left < until
+    last_allowed = max_turns is not None and turn >= max_turns
+    if last_allowed and last_turn_prompt and (
+        not messages or messages[-1].get("content") != last_turn_prompt
+    ):
+      messages.append({"role": "user", "content": last_turn_prompt})
     if wrap_up and messages[-1:] != [config.WRAP_UP]:
       messages.append(dict(config.WRAP_UP))
-    timeout = _call_timeout(left, until, wrap_up)
+    timeout = _call_timeout(left, until, wrap_up or last_allowed)
+    active_tools = tool_list
+    active_choice = "none" if last_allowed else tool_choice
     create_kwargs: dict[str, Any] = {
         "model": config.MODEL,
         "messages": marked(messages),
-        "tools": tool_list,
-        "tool_choice": tool_choice,
+        "tools": active_tools,
+        "tool_choice": active_choice,
         "max_completion_tokens": config.MAX_OUTPUT_TOKENS,
     }
     if reasoning_effort:
@@ -585,11 +595,11 @@ async def agent(
       session.final_message = text
     turn_msg = message.model_dump(exclude_none=True)
 
-    if wrap_up or not valid_calls:
+    if wrap_up or last_allowed or not valid_calls:
       turn_msg.pop("tool_calls", None)
       if message.content:
         messages.append(turn_msg)
-      if wrap_up or (message.content and not cut) or nudges == config.MAX_NUDGES:
+      if last_allowed or wrap_up or (message.content and not cut) or nudges == config.MAX_NUDGES:
         await session.log(
             f"=== {role} done ({turn} turns, {executor.calc_runs} calc runs) ==="
         )
