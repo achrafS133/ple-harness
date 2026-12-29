@@ -41,6 +41,11 @@ _INPUT_HINT = re.compile(
     r"\b(provided|given|input|source|example|see|attached|reference)\b",
     re.I,
 )
+_INPLACE_HINT = re.compile(
+    r"\b(in[- ]place|modify|update|edit|overwrite|revise|correct|replace)\b",
+    re.I,
+)
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.S | re.I)
 _SKIP_DIR_RE = re.compile(
     r"(^|/)(docs?|inputs?|data|examples?|reference|src)/",
     re.I,
@@ -88,6 +93,8 @@ def _looks_like_output(path: str, window: str) -> bool:
     return True
   if _CALC_PY_RE.search(lowered):
     return False
+  if _INPLACE_HINT.search(window):
+    return True
   if _SKIP_DIR_RE.search(lowered) and not _OUTPUT_HINT.search(window):
     return False
   if _OUTPUT_HINT.search(window):
@@ -128,6 +135,115 @@ def merge_deliverables(
       if path:
         merged[path] = dict(item)
   return [merged[key] for key in sorted(merged)]
+
+
+def _item_for(path: str, workdir: str) -> dict[str, Any] | None:
+  raw = _norm_rel(str(path or ""))
+  if not raw or raw.startswith("http"):
+    return None
+  abs_path = resolve_path(workdir, raw)
+  if _CALC_PY_RE.search(abs_path.lower()):
+    return None
+  return {
+      "path": abs_path,
+      "requested": raw,
+      "format": _format_of(abs_path),
+      "required": True,
+  }
+
+
+def _paths_from_json_obj(data: Any) -> list[str]:
+  if isinstance(data, list):
+    paths: list[str] = []
+    for item in data:
+      if isinstance(item, str):
+        paths.append(item)
+      elif isinstance(item, dict) and item.get("path"):
+        paths.append(str(item["path"]))
+    return paths
+  if isinstance(data, dict):
+    for key in ("deliverables", "outputs", "paths"):
+      if key in data:
+        return _paths_from_json_obj(data[key])
+  return []
+
+
+def parse_planner_deliverables(plan: str, workdir: str) -> list[dict[str, Any]]:
+  """Read the planner's explicit JSON deliverable list; this is the main source."""
+  text = plan or ""
+  candidates: list[str] = [match.group(1) for match in _JSON_FENCE_RE.finditer(text)]
+  if not candidates:
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+      candidates.append(text[start : end + 1])
+    start = text.find("[")
+    end = text.rfind("]")
+    if start >= 0 and end > start:
+      candidates.append(text[start : end + 1])
+  found: dict[str, dict[str, Any]] = {}
+  for raw_json in candidates:
+    try:
+      data = json.loads(raw_json)
+    except ValueError:
+      continue
+    for path in _paths_from_json_obj(data):
+      item = _item_for(path, workdir)
+      if item:
+        found[item["path"]] = item
+    if found:
+      break
+  return [found[key] for key in sorted(found)]
+
+
+def asks_inplace_modify(instruction: str, path: str) -> bool:
+  """True when the task text asks to change this existing file in place."""
+  text = instruction or ""
+  base = posixpath.basename(path)
+  for needle in {path, base, _norm_rel(path)}:
+    if not needle:
+      continue
+    idx = text.lower().find(needle.lower())
+    while idx >= 0:
+      window = _sentence_window(text, idx, idx + len(needle))
+      if _INPLACE_HINT.search(window):
+        return True
+      idx = text.lower().find(needle.lower(), idx + len(needle))
+  return False
+
+
+def exclude_preexisting(
+    items: list[dict[str, Any]],
+    preexisting: set[str] | list[str] | None,
+    instruction: str,
+) -> list[dict[str, Any]]:
+  """Drop snapshot input files unless the task asks to modify them in place."""
+  existing = {posixpath.normpath(str(path)) for path in (preexisting or [])}
+  kept: list[dict[str, Any]] = []
+  for item in items:
+    path = posixpath.normpath(str(item.get("path") or ""))
+    if path in existing and not asks_inplace_modify(instruction, path):
+      continue
+    kept.append(item)
+  return kept
+
+
+def select_deliverables(
+    instruction: str,
+    plan: str,
+    workdir: str,
+    preexisting: set[str] | list[str] | None = None,
+) -> list[dict[str, Any]]:
+  """Planner JSON is the main source; regex parsing is only a fallback."""
+  planned = parse_planner_deliverables(plan, workdir)
+  if planned:
+    items = planned
+  else:
+    items = merge_deliverables(
+        parse_deliverables(instruction, workdir),
+        parse_deliverables(plan, workdir),
+    )
+  return exclude_preexisting(items, preexisting, instruction)
 
 
 def manifest_payload(
@@ -343,11 +459,36 @@ def evaluate_manifest(
       local = os.path.join(root, path.lstrip("/"))
     checked.append(path)
     failures.extend(check_one(local))
+  if not checked:
+    return {
+        "ok": False,
+        "status": "unknown",
+        "checked": [],
+        "failures": [
+            _issue(
+                "n/a",
+                "no deliverable paths listed",
+                "list required output paths in the planner JSON and deliverables manifest",
+            )
+        ],
+    }
   return {
       "ok": not failures,
+      "status": "pass" if not failures else "fail",
       "checked": checked,
       "failures": failures,
   }
+
+
+def gate_allows_early_exit(report: dict[str, Any] | None) -> bool:
+  """Early exit is allowed only after a non-empty manifest fully passes."""
+  if not report:
+    return False
+  if report.get("status") == "unknown":
+    return False
+  if not report.get("checked"):
+    return False
+  return bool(report.get("ok")) and report.get("status", "pass") == "pass"
 
 
 def repair_prompt(report: dict[str, Any]) -> str:
@@ -511,7 +652,24 @@ def main():
             continue
         checked.append(path)
         failures.extend(check_one(path))
-    json.dump({"ok": not failures, "checked": checked, "failures": failures}, sys.stdout)
+    if not checked:
+        json.dump({
+            "ok": False,
+            "status": "unknown",
+            "checked": [],
+            "failures": [issue(
+                "n/a",
+                "no deliverable paths listed",
+                "list required output paths in the planner JSON and deliverables manifest",
+            )],
+        }, sys.stdout)
+        return
+    json.dump({
+        "ok": not failures,
+        "status": "pass" if not failures else "fail",
+        "checked": checked,
+        "failures": failures,
+    }, sys.stdout)
 
 if __name__ == "__main__":
     main()

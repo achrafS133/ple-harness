@@ -66,6 +66,17 @@ async def _list_files(session: taskbridge.Session, root: str, exclude_work: bool
   return "\n".join(lines) if lines else f"(no files listed under {root})"
 
 
+async def _snapshot_files(session: taskbridge.Session, root: str) -> set[str]:
+  result = await session.exec(
+      f"find {root} -type f -print 2>/dev/null | sort || true"
+  )
+  return {
+      posixpath.normpath(ln.strip())
+      for ln in result.get("output", "").splitlines()
+      if ln.strip()
+  }
+
+
 async def _write_manifest(
     session: taskbridge.Session,
     items: list[dict],
@@ -86,6 +97,7 @@ async def _run_gate(session: taskbridge.Session) -> dict:
   except taskbridge.TaskError as exc:
     return {
         "ok": False,
+        "status": "unknown",
         "checked": [],
         "failures": [{
             "path": manifest_path,
@@ -108,6 +120,11 @@ async def _run_gate(session: taskbridge.Session) -> dict:
     }
   if result.get("exit_code") not in (0, None) and report.get("ok"):
     report["ok"] = False
+  if not report.get("checked"):
+    report["ok"] = False
+    report["status"] = "unknown"
+  elif "status" not in report:
+    report["status"] = "pass" if report.get("ok") else "fail"
   return report
 
 
@@ -154,7 +171,14 @@ async def solve(session: taskbridge.Session) -> str:
 
   task = session.instruction
   plan = ""
-  manifest_items = deliverables.parse_deliverables(task, session.workdir)
+  try:
+    preexisting = await _snapshot_files(session, session.workdir)
+  except taskbridge.TaskError as exc:
+    preexisting = set()
+    await session.log(f"input snapshot skipped: {exc}")
+  manifest_items = deliverables.select_deliverables(
+      task, plan, session.workdir, preexisting
+  )
   try:
     await _write_manifest(session, manifest_items)
   except taskbridge.TaskError as exc:
@@ -272,9 +296,8 @@ async def solve(session: taskbridge.Session) -> str:
       role="planner",
   )
   await session.log(f"plan preview: {plan[:800]}")
-  manifest_items = deliverables.merge_deliverables(
-      manifest_items,
-      deliverables.parse_deliverables(plan, session.workdir),
+  manifest_items = deliverables.select_deliverables(
+      task, plan, session.workdir, preexisting
   )
   try:
     await _write_manifest(session, manifest_items)
@@ -287,6 +310,18 @@ async def solve(session: taskbridge.Session) -> str:
 
   if stop_now():
     return _done_text(session, plan)
+
+  try:
+    preexisting = await _snapshot_files(session, session.workdir)
+  except taskbridge.TaskError as exc:
+    await session.log(f"pre-worker snapshot skipped: {exc}")
+  manifest_items = deliverables.exclude_preexisting(
+      manifest_items, preexisting, task
+  )
+  try:
+    await _write_manifest(session, manifest_items)
+  except taskbridge.TaskError as exc:
+    await session.log(f"pre-worker manifest update skipped: {exc}")
 
   await session.log("--- stage: worker ---")
   draft_paths = [str(item.get("path")) for item in manifest_items]
@@ -422,7 +457,7 @@ async def solve(session: taskbridge.Session) -> str:
     )
 
   skip_polish = (
-      bool(gate_report.get("ok"))
+      deliverables.gate_allows_early_exit(gate_report)
       and prompts.is_verifier_pass(last_verdict)
       and not prompts.has_tier1_gaps(last_verdict)
   )

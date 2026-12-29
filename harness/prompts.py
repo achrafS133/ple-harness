@@ -104,6 +104,11 @@ Plan sections (use headings):
 4. **Calculation plan** — every Python script under {calc_dir}: filename, inputs, `python3 ...` command, expected \
 stdout lines / numeric outputs
 5. **Verification** — how scripts and deliverables will be re-run and compared
+End the plan with a fenced JSON block listing only files the worker must create or explicitly modify in place:
+```json
+{{"deliverables": ["relative/or/absolute/output.ext"]}}
+```
+Do not list provided input files unless the task asks to modify them in place.
 {mcp}"""
 
 WORKER = """Licensed-practice engineer in a Linux container (no internet). Bash starts in {workdir}.{mcp}
