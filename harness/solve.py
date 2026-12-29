@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import posixpath
 
@@ -86,6 +87,67 @@ async def _write_manifest(
   await session.exec(f"mkdir -p {posixpath.dirname(path)}")
   await session.write_file(path, json.dumps(payload, indent=2) + "\n")
   return path
+
+
+async def _hash_paths(
+    session: taskbridge.Session,
+    paths: set[str] | list[str],
+) -> dict[str, str]:
+  hashes: dict[str, str] = {}
+  for path in paths:
+    key = posixpath.normpath(str(path))
+    try:
+      data = await session.read_file(key)
+    except taskbridge.TaskError:
+      continue
+    hashes[key] = hashlib.sha256(data).hexdigest()
+  return hashes
+
+
+async def _attach_modify_hashes(
+    session: taskbridge.Session,
+    items: list[dict],
+    baselines: dict[str, str] | None = None,
+) -> list[dict]:
+  attached: list[dict] = []
+  stored = dict(baselines or {})
+  for item in items:
+    row = dict(item)
+    row["mode"] = deliverables.normalize_mode(row.get("mode"))
+    path = posixpath.normpath(str(row.get("path") or ""))
+    if row["mode"] == "modify" and path:
+      digest = stored.get(path)
+      if not digest:
+        try:
+          data = await session.read_file(path)
+          digest = hashlib.sha256(data).hexdigest()
+        except taskbridge.TaskError:
+          digest = ""
+      if digest:
+        row["baseline_sha256"] = digest
+        stored[path] = digest
+      else:
+        row.pop("baseline_sha256", None)
+    attached.append(row)
+  return attached
+
+
+async def _load_manifest_items(session: taskbridge.Session) -> list[dict]:
+  path = deliverables.deliverables_manifest_path(session.workdir)
+  try:
+    payload = json.loads((await session.read_file(path)).decode("utf-8", "replace"))
+  except (taskbridge.TaskError, ValueError):
+    return []
+  items = payload.get("deliverables") if isinstance(payload, dict) else None
+  loaded = []
+  for item in items or []:
+    if not isinstance(item, dict) or not item.get("path"):
+      continue
+    row = dict(item)
+    row["path"] = deliverables.resolve_path(session.workdir, str(row["path"]))
+    row["mode"] = deliverables.normalize_mode(row.get("mode"))
+    loaded.append(row)
+  return loaded
 
 
 async def _run_gate(session: taskbridge.Session) -> dict:
@@ -243,16 +305,22 @@ async def solve(session: taskbridge.Session) -> str:
     await session.log(f"numerical pass: {numerical[:800]}")
     return prompts.merge_verdicts(primary, numerical)
 
+  unknown_repairs_used = 0
+  modify_baselines: dict[str, str] = {}
+
   async def run_completion_gate(work_messages: list, summary_text: str) -> tuple[str, dict]:
+    nonlocal unknown_repairs_used
     report = await _run_gate(session)
     rounds = 0
     while (
         not report.get("ok")
-        and rounds < config.MAX_COMPLETION_REPAIR_ROUNDS
+        and rounds < deliverables.completion_repair_budget(report, unknown_repairs_used)
         and not stop_now()
         and time_for(config.WRAP_UP_SEC)
     ):
       rounds += 1
+      if report.get("status") == "unknown":
+        unknown_repairs_used += 1
       await session.log(
           f"--- stage: completion-repair {rounds} --- "
           f"{len(report.get('failures') or [])} failure(s)"
@@ -273,6 +341,16 @@ async def solve(session: taskbridge.Session) -> str:
           )
           or summary_text
       )
+      reloaded = await _load_manifest_items(session)
+      if reloaded:
+        reloaded = deliverables.restore_modify_baselines(
+            reloaded, modify_baselines, session.workdir
+        )
+        manifest_items[:] = reloaded
+        try:
+          await _write_manifest(session, manifest_items)
+        except taskbridge.TaskError as exc:
+          await session.log(f"repaired manifest hash restore skipped: {exc}")
       report = await _run_gate(session)
     await session.log(
         "completion gate: "
@@ -318,6 +396,15 @@ async def solve(session: taskbridge.Session) -> str:
   manifest_items = deliverables.exclude_preexisting(
       manifest_items, preexisting, task
   )
+  modify_baselines = await _hash_paths(session, preexisting)
+  manifest_items = await _attach_modify_hashes(
+      session, manifest_items, modify_baselines
+  )
+  for item in manifest_items:
+    path = posixpath.normpath(str(item.get("path") or ""))
+    digest = str(item.get("baseline_sha256") or "")
+    if path and digest:
+      modify_baselines[path] = digest
   try:
     await _write_manifest(session, manifest_items)
   except taskbridge.TaskError as exc:

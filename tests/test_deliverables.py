@@ -12,11 +12,15 @@ from pathlib import Path
 
 from harness.deliverables import (
     CONTAINER_CHECK_SCRIPT,
+    attach_modify_hashes,
+    completion_repair_budget,
     evaluate_manifest,
+    file_sha256,
     gate_allows_early_exit,
     parse_deliverables,
     parse_planner_deliverables,
     repair_prompt,
+    restore_modify_baselines,
     select_deliverables,
 )
 
@@ -231,8 +235,80 @@ Create the submission archive only.
 """
   planned = parse_planner_deliverables(plan, "/app/files/task")
   assert [item["path"] for item in planned] == ["/app/files/task/output/submission.zip"]
+  assert planned[0]["mode"] == "create"
   items = select_deliverables(instruction, plan, "/app/files/task", set())
   assert [item["path"] for item in items] == ["/app/files/task/output/submission.zip"]
+
+
+def test_planner_json_accepts_create_and_modify_objects():
+  plan = """
+```json
+{"deliverables": [
+  {"path": "output/model.ifc", "mode": "create"},
+  {"path": "inputs/schedule.xlsx", "mode": "modify"},
+  "output/summary.csv"
+]}
+```
+"""
+  planned = parse_planner_deliverables(plan, "/app/files/task")
+  by_path = {item["path"]: item["mode"] for item in planned}
+  assert by_path["/app/files/task/output/model.ifc"] == "create"
+  assert by_path["/app/files/task/inputs/schedule.xlsx"] == "modify"
+  assert by_path["/app/files/task/output/summary.csv"] == "create"
+
+
+def test_modify_mode_keeps_preexisting_file_without_filename_in_task():
+  instruction = "Correct the provided workbook, then write the IFC model."
+  plan = """
+```json
+{"deliverables": [
+  {"path": "inputs/schedule.xlsx", "mode": "modify"},
+  {"path": "docs/site_plan.pdf", "mode": "create"},
+  {"path": "output/model.ifc", "mode": "create"}
+]}
+```
+"""
+  preexisting = {
+      "/app/files/task/inputs/schedule.xlsx",
+      "/app/files/task/docs/site_plan.pdf",
+  }
+  items = select_deliverables(instruction, plan, "/app/files/task", preexisting)
+  by_path = {item["path"]: item["mode"] for item in items}
+  assert by_path["/app/files/task/inputs/schedule.xlsx"] == "modify"
+  assert "/app/files/task/docs/site_plan.pdf" not in by_path
+  assert by_path["/app/files/task/output/model.ifc"] == "create"
+
+
+def test_unchanged_modify_target_fails_gate(tmp_path: Path):
+  path = tmp_path / "inputs" / "schedule.xlsx"
+  _valid_xlsx(path)
+  items = attach_modify_hashes(
+      [{"path": str(path), "mode": "modify"}],
+  )
+  assert items[0]["baseline_sha256"] == file_sha256(str(path))
+  report = evaluate_manifest({"deliverables": items})
+  assert report["ok"] is False
+  assert any("unchanged" in item["problem"] for item in report["failures"])
+  path.write_bytes(path.read_bytes() + b" ")
+  changed = evaluate_manifest({"deliverables": items})
+  # Appending bytes makes a non-xlsx; the gate must still see a content change
+  # rather than the unchanged-hash failure.
+  assert not any("unchanged" in item["problem"] for item in changed["failures"])
+  restored = restore_modify_baselines(
+      [{"path": "inputs/schedule.xlsx", "mode": "modify"}],
+      {str(path): items[0]["baseline_sha256"]},
+      str(tmp_path),
+  )
+  assert restored[0]["baseline_sha256"] == items[0]["baseline_sha256"]
+
+
+def test_unknown_status_allows_one_repair_and_asks_for_manifest_paths():
+  report = evaluate_manifest({"deliverables": []})
+  assert completion_repair_budget(report, 0) == 1
+  assert completion_repair_budget(report, 1) == 0
+  prompt = repair_prompt(report)
+  assert "_work/deliverables.json" in prompt
+  assert "real output paths" in prompt
 
 
 def test_container_script_matches_local_gate(tmp_path: Path):
@@ -276,3 +352,35 @@ def test_container_script_empty_manifest_is_unknown(tmp_path: Path):
   report = json.loads(proc.stdout)
   assert report["ok"] is False
   assert report["status"] == "unknown"
+
+
+def test_container_script_fails_unchanged_modify_target(tmp_path: Path):
+  path = tmp_path / "sheet.csv"
+  _write(path, "item,qty\nbeam,2\n")
+  digest = file_sha256(str(path))
+  manifest_path = tmp_path / "deliverables.json"
+  script_path = tmp_path / "check_deliverables.py"
+  manifest_path.write_text(
+      json.dumps({
+          "deliverables": [{
+              "path": str(path),
+              "mode": "modify",
+              "baseline_sha256": digest,
+          }]
+      }),
+      encoding="utf-8",
+  )
+  script_path.write_text(CONTAINER_CHECK_SCRIPT, encoding="utf-8")
+  import subprocess
+  import sys
+
+  proc = subprocess.run(
+      [sys.executable, str(script_path), str(manifest_path)],
+      check=False,
+      capture_output=True,
+      text=True,
+  )
+  assert proc.returncode == 0, proc.stderr
+  report = json.loads(proc.stdout)
+  assert report["ok"] is False
+  assert any("unchanged" in item["problem"] for item in report["failures"])
