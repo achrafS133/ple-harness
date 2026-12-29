@@ -18,6 +18,7 @@ RESERVE_FOR_DONE_SEC = 90
 STOP_BEFORE_SEC = 90
 MAX_COMPLETION_REPAIR_ROUNDS = 2
 MAX_AUDIT_REPAIR_ROUNDS = 2
+PLANNER_MAX_TURNS = int(os.environ.get("PLANNER_MAX_TURNS", "8"))
 AUDIT_CALC_DIR = "/tmp/audit_calcs"
 TIME_URGENT_SEC = 600
 # Stronger nudge: stop exploration, ship deliverables.

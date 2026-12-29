@@ -22,7 +22,7 @@ from harness.deliverables import (
     parse_deliverables,
     parse_planner_deliverables,
     parse_sha256sum_output,
-    reject_preexisting_creates,
+    promote_preexisting_outputs,
     repair_prompt,
     restore_modify_baselines,
     select_deliverables,
@@ -280,7 +280,7 @@ def test_modify_mode_keeps_preexisting_file_without_filename_in_task():
   items = select_deliverables(instruction, plan, "/app/files/task", preexisting)
   by_path = {item["path"]: item["mode"] for item in items}
   assert by_path["/app/files/task/inputs/schedule.xlsx"] == "modify"
-  assert "/app/files/task/docs/site_plan.pdf" not in by_path
+  assert by_path["/app/files/task/docs/site_plan.pdf"] == "modify"
   assert by_path["/app/files/task/output/model.ifc"] == "create"
 
 
@@ -466,7 +466,7 @@ def test_container_script_missing_modify_baseline_is_unknown(tmp_path: Path):
   assert any("baseline" in item["problem"] for item in report["failures"])
 
 
-def test_reload_rejects_create_entries_that_existed_before_worker():
+def test_reload_keeps_preexisting_outputs_as_modify():
   preexisting = {
       "/app/files/task/inputs/schedule.xlsx",
       "/app/files/task/docs/site_plan.pdf",
@@ -476,11 +476,10 @@ def test_reload_rejects_create_entries_that_existed_before_worker():
       {"path": "docs/site_plan.pdf", "mode": "modify"},
       {"path": "output/model.ifc", "mode": "create"},
   ]
-  kept, rejected = reject_preexisting_creates(
+  kept = promote_preexisting_outputs(
       reloaded, preexisting, "/app/files/task"
   )
   kept_paths = {item["path"]: item["mode"] for item in kept}
-  assert "/app/files/task/inputs/schedule.xlsx" not in kept_paths
-  assert rejected == ["/app/files/task/inputs/schedule.xlsx"]
+  assert kept_paths["/app/files/task/inputs/schedule.xlsx"] == "modify"
   assert kept_paths["/app/files/task/docs/site_plan.pdf"] == "modify"
   assert kept_paths["/app/files/task/output/model.ifc"] == "create"

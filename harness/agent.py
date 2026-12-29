@@ -18,6 +18,7 @@ from harness.stream import (
     StreamSilence,
     error_payload,
     is_bad_request,
+    is_daily_quota,
     is_retryable,
     jittered_wait,
     read_stream,
@@ -147,6 +148,15 @@ def usage_counts(usage: Any) -> tuple[int, int, int]:
   return input_tokens, completion, cached
 
 
+async def log_stage_usage(session: taskbridge.Session, role: str) -> None:
+  usage_row = (getattr(session, "stage_usage", {}) or {}).get(role) or {}
+  await session.log(
+      f"stage {role}: requests={usage_row.get('requests', 0)}"
+      f" tokens_in={usage_row.get('input_tokens', 0)}"
+      f" tokens_out={usage_row.get('output_tokens', 0)}"
+  )
+
+
 def _call_timeout(left: float | None, until: float, wrap_up: bool) -> float | None:
   if left is None:
     return None
@@ -185,12 +195,20 @@ async def recover(
     if is_bad_request(exc):
       await session.log(f"model bad request (not retrying): {error_payload(exc)}")
       return False
+    if is_daily_quota(exc):
+      await session.log("quota exhausted")
+      return False
     wait = next(waits, None)
     if wait is None or not is_retryable(exc):
       return False
+    delay = jittered_wait(wait)
+    left = session.time_left()
+    if left is not None and delay > left:
+      await session.log("quota exhausted")
+      return False
     await _sleep_retry(
         session,
-        jittered_wait(wait),
+        delay,
         until,
         f"model API error ({error_payload(exc)[:240]})",
     )
@@ -207,9 +225,14 @@ async def recover(
     wait = next(waits, None)
     if wait is None:
       return False
+    delay = jittered_wait(wait)
+    left = session.time_left()
+    if left is not None and delay > left:
+      await session.log("quota exhausted")
+      return False
     await _sleep_retry(
         session,
-        jittered_wait(wait),
+        delay,
         until,
         f"model stream/connection ({type(exc).__name__}: {str(exc)[:160]})",
     )
@@ -393,6 +416,7 @@ async def agent(
     executor: ToolExecutor,
     final: bool = False,
     role: str = "agent",
+    max_turns: int | None = None,
 ) -> str:
   nudges, empty_nudges, head, waits = 0, 0, "", iter(config.RETRY_WAITS)
   urgent_sent = False
@@ -408,12 +432,17 @@ async def agent(
   await session.log(f"=== {role} start{clock} ===")
   while True:
     turn += 1
+    if max_turns is not None and turn > max_turns:
+      await session.log(f"{role}: turn cap {max_turns} reached")
+      await log_stage_usage(session, role)
+      return head or session.final_message or ""
     left = session.time_left()
     if past_stop(session):
       await session.log(
           f"{role}: STOP_BEFORE_SEC={config.STOP_BEFORE_SEC} reached;"
           " returning current answer"
       )
+      await log_stage_usage(session, role)
       return head or session.final_message or ""
     budget = budget_for(session)
     if budget.exhausted():
@@ -421,6 +450,7 @@ async def agent(
           f"{role}: token cap {config.TOKEN_CAP_TOTAL} reached"
           f" ({budget.total} counted); returning current answer"
       )
+      await log_stage_usage(session, role)
       return head or session.final_message or ""
     if (
         left is not None
@@ -490,8 +520,16 @@ async def agent(
       await session.log(f"{role}: model failed: {error_payload(exc)[:400]}")
       raise
     waits = iter(config.RETRY_WAITS)
+    stats = getattr(session, "stage_usage", None)
+    if not isinstance(stats, dict):
+      stats = {}
+      setattr(session, "stage_usage", stats)
+    row = stats.setdefault(role, {"requests": 0, "input_tokens": 0, "output_tokens": 0})
+    row["requests"] += 1
     if reply.usage:
       input_tokens, output_tokens, cache_read, cache_write = usage_parts(reply.usage)
+      row["input_tokens"] += input_tokens
+      row["output_tokens"] += output_tokens
       budget = budget_for(session)
       budget.add(input_tokens, output_tokens, cache_read, cache_write)
       await session.usage(
@@ -555,6 +593,7 @@ async def agent(
         await session.log(
             f"=== {role} done ({turn} turns, {executor.calc_runs} calc runs) ==="
         )
+        await log_stage_usage(session, role)
         return text
       nudges, head = nudges + 1, text
       messages.append({

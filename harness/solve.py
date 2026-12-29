@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 
 import taskbridge
 
 from harness import config
+from harness import constraints
 from harness import deliverables
 from harness import prompts
 from harness.agent import agent, conversation_system, past_stop
@@ -95,11 +97,15 @@ async def _sha256sum_paths(
   targets = [posixpath.normpath(str(path)) for path in paths if path]
   if not targets:
     return {}
-  try:
-    result = await session.exec(deliverables.sha256sum_command(targets))
-  except taskbridge.TaskError:
-    return {}
-  return deliverables.parse_sha256sum_output(str(result.get("output") or ""))
+  hashes: dict[str, str] = {}
+  for idx in range(0, len(targets), 40):
+    chunk = targets[idx : idx + 40]
+    try:
+      result = await session.exec(deliverables.sha256sum_command(chunk))
+    except taskbridge.TaskError:
+      continue
+    hashes.update(deliverables.parse_sha256sum_output(str(result.get("output") or "")))
+  return hashes
 
 
 async def _attach_modify_hashes(
@@ -187,10 +193,50 @@ async def _run_gate(session: taskbridge.Session) -> dict:
   return report
 
 
+async def _run_constraint_check(
+    session: taskbridge.Session,
+    task: str,
+    paths: list[str],
+) -> dict:
+  script_path = posixpath.join(session.workdir, "_work", "check_constraints.py")
+  task_path = posixpath.join(session.workdir, "_work", "constraint_task.txt")
+  paths_path = posixpath.join(session.workdir, "_work", "constraint_paths.json")
+  try:
+    source_path = os.path.join(os.path.dirname(__file__), "constraints.py")
+    with open(source_path, encoding="utf-8") as handle:
+      source = handle.read()
+    await session.write_file(script_path, source)
+    await session.write_file(task_path, task)
+    await session.write_file(paths_path, json.dumps(paths))
+    result = await session.exec(f"python3 {script_path} {task_path} {paths_path}")
+    output = (result.get("output") or "").strip()
+    report = json.loads(output.splitlines()[-1] if output else "{}")
+  except (taskbridge.TaskError, OSError, ValueError) as exc:
+    return {
+        "ok": False,
+        "status": "unverified",
+        "results": [{
+            "constraint": "hard constraints from the task",
+            "status": "unverified",
+            "evidence": f"constraint checker failed ({exc})",
+        }],
+        "unverified": [],
+        "failures": [],
+    }
+  if report.get("status") != "pass":
+    report["ok"] = False
+  return report
+
+
 async def solve(session: taskbridge.Session) -> str:
   mcp = MCPBridge(session)
   mcp_blurb = await mcp.connect()
   executor = ToolExecutor(session, mcp if mcp.mcp else None)
+  planner_executor = ToolExecutor(
+      session,
+      mcp if mcp.mcp else None,
+      planner_only=True,
+  )
   read_executor = ToolExecutor(session, None, read_only_only=True)
   audit_executor = ToolExecutor(
       session,
@@ -235,9 +281,16 @@ async def solve(session: taskbridge.Session) -> str:
   except taskbridge.TaskError as exc:
     preexisting = set()
     await session.log(f"input snapshot skipped: {exc}")
+  preexisting_paths = sorted(preexisting)
+  await session.log(f"pre-planner snapshot: {len(preexisting_paths)} path(s)")
+  modify_baselines = await _sha256sum_paths(session, preexisting_paths)
+  await session.log(f"pre-planner hashes: {len(modify_baselines)} file(s)")
   manifest_items = deliverables.select_deliverables(
       task, plan, session.workdir, preexisting
   )
+  trivial = constraints.is_trivial_task(task, len(manifest_items))
+  if trivial:
+    await session.log("trivial task: extra planner/auditor/verifier stages may be skipped")
   try:
     await _write_manifest(session, manifest_items)
   except taskbridge.TaskError as exc:
@@ -293,6 +346,9 @@ async def solve(session: taskbridge.Session) -> str:
       extra: str = "",
   ) -> str:
     primary = await run_verifier(summary_text, role, deadline, extra)
+    if trivial:
+      await session.log(f"{role}: skipping extra numerical verifier (trivial task)")
+      return primary
     if not time_for(config.WRAP_UP_SEC * 2):
       await session.log(f"{role}: skipping numerical pass (low time)")
       return primary
@@ -303,7 +359,6 @@ async def solve(session: taskbridge.Session) -> str:
     return prompts.merge_verdicts(primary, numerical)
 
   unknown_repairs_used = 0
-  modify_baselines: dict[str, str] = {}
 
   async def run_completion_gate(work_messages: list, summary_text: str) -> tuple[str, dict]:
     nonlocal unknown_repairs_used
@@ -343,13 +398,12 @@ async def solve(session: taskbridge.Session) -> str:
         reloaded = deliverables.restore_modify_baselines(
             reloaded, modify_baselines, session.workdir
         )
-        reloaded, rejected = deliverables.reject_preexisting_creates(
+        reloaded = deliverables.promote_preexisting_outputs(
             reloaded, preexisting, session.workdir
         )
-        if rejected:
-          await session.log(
-              "rejected preexisting create paths: " + ", ".join(rejected)
-          )
+        reloaded = await _attach_modify_hashes(
+            session, reloaded, modify_baselines
+        )
         for path in deliverables.missing_modify_baselines(reloaded):
           await session.log(f"modify baseline missing: {path}")
         manifest_items[:] = reloaded
@@ -367,19 +421,24 @@ async def solve(session: taskbridge.Session) -> str:
   if stop_now():
     return _done_text(session)
 
-  await session.log("--- stage: planner ---")
-  plan = await agent(
-      session,
-      conversation_system(
-          prompts.planner_system(session.workdir, mcp_blurb, task),
-          task,
-      ),
-      read_only_tools(mcp, allow_mcp=True),
-      until(1 - config.PLAN_SHARE),
-      executor,
-      role="planner",
-  )
-  await session.log(f"plan preview: {plan[:800]}")
+  if trivial:
+    await session.log("--- stage: planner skipped (trivial task) ---")
+    plan = ""
+  else:
+    await session.log("--- stage: planner ---")
+    plan = await agent(
+        session,
+        conversation_system(
+            prompts.planner_system(session.workdir, mcp_blurb, task),
+            task,
+        ),
+        read_only_tools(mcp, allow_mcp=True),
+        until(1 - config.PLAN_SHARE),
+        planner_executor,
+        role="planner",
+        max_turns=config.PLANNER_MAX_TURNS,
+    )
+    await session.log(f"plan preview: {plan[:800]}")
   manifest_items = deliverables.select_deliverables(
       task, plan, session.workdir, preexisting
   )
@@ -395,19 +454,8 @@ async def solve(session: taskbridge.Session) -> str:
   if stop_now():
     return _done_text(session, plan)
 
-  try:
-    preexisting = await _snapshot_files(session, session.workdir)
-  except taskbridge.TaskError as exc:
-    await session.log(f"pre-worker snapshot skipped: {exc}")
   manifest_items = deliverables.exclude_preexisting(
       manifest_items, preexisting, task
-  )
-  preexisting_paths = sorted(preexisting)
-  await session.log(
-      f"pre-worker snapshot: {len(preexisting_paths)} path(s)"
-  )
-  modify_baselines = await _sha256sum_paths(
-      session, deliverables.modify_hash_targets(manifest_items)
   )
   manifest_items = await _attach_modify_hashes(
       session, manifest_items, modify_baselines
@@ -467,7 +515,9 @@ async def solve(session: taskbridge.Session) -> str:
 
   last_verdict = ""
   skip_polish = False
-  if not stop_now() and time_for(config.WRAP_UP_SEC):
+  if trivial:
+    await session.log("--- stage: blind auditor skipped (trivial task) ---")
+  elif not stop_now() and time_for(config.WRAP_UP_SEC):
     await session.log("--- stage: blind auditor ---")
     source_list = await _list_files(session, session.workdir, exclude_work=True)
     deliverable_list = "\n".join(
@@ -555,10 +605,24 @@ async def solve(session: taskbridge.Session) -> str:
         else verifier_verdict
     )
 
+  constraint_report = {"ok": False, "status": "unverified", "results": []}
+  if not stop_now():
+    constraint_report = await _run_constraint_check(
+        session, task, [str(item.get("path")) for item in manifest_items]
+    )
+    await session.log(constraints.constraint_report_text(constraint_report)[:1200])
+    if constraint_report.get("status") != "pass":
+      last_verdict = (
+          (last_verdict + "\n" if last_verdict else "")
+          + "CONSTRAINT GAPS:\n"
+          + constraints.constraint_report_text(constraint_report)
+      )
+
   skip_polish = (
       deliverables.gate_allows_early_exit(gate_report)
       and prompts.is_verifier_pass(last_verdict)
       and not prompts.has_tier1_gaps(last_verdict)
+      and constraint_report.get("status") == "pass"
   )
   if skip_polish:
     await session.log(
@@ -653,6 +717,20 @@ async def solve(session: taskbridge.Session) -> str:
     await session.log("--- stage: deliverable gate (pre-done) ---")
     summary, gate_report = await run_completion_gate(work, summary)
 
+  constraint_report = {"ok": False, "status": "unverified", "results": []}
+  if not stop_now():
+    await session.log("--- stage: reopen deliverables and check constraints ---")
+    constraint_report = await _run_constraint_check(
+        session, task, [str(item.get("path")) for item in manifest_items]
+    )
+    await session.log(constraints.constraint_report_text(constraint_report)[:1200])
+    if constraint_report.get("status") != "pass":
+      last_verdict = (
+          (last_verdict + "\n" if last_verdict else "")
+          + "CONSTRAINT GAPS:\n"
+          + constraints.constraint_report_text(constraint_report)
+      )
+
   if time_for(config.WRAP_UP_SEC) and not stop_now():
     await session.log("--- stage: summarizer ---")
     _, calc_list, calc_log = await review_context(summary)
@@ -667,6 +745,10 @@ async def solve(session: taskbridge.Session) -> str:
           "\n\n## Deliverable gate\n"
           + json.dumps(gate_report.get("failures") or [], indent=2)
       )
+    summarizer_input += (
+        "\n\n## Hard constraint check (unverified is not a pass)\n"
+        + constraints.constraint_report_text(constraint_report)
+    )
     final = await agent(
         session,
         conversation_system(

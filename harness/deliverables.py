@@ -229,41 +229,31 @@ def exclude_preexisting(
     preexisting: set[str] | list[str] | None,
     instruction: str = "",
 ) -> list[dict[str, Any]]:
-  """Keep pre-existing files only when the planner marked them modify."""
-  del instruction  # Mode comes from the planner JSON, not filename mentions.
-  existing = {posixpath.normpath(str(path)) for path in (preexisting or [])}
-  kept: list[dict[str, Any]] = []
-  for item in items:
-    path = posixpath.normpath(str(item.get("path") or ""))
-    mode = normalize_mode(item.get("mode"))
-    if path in existing and mode != "modify":
-      continue
-    kept.append({**item, "mode": mode})
-  return kept
+  """Listed pre-existing outputs stay in the gate as modify targets."""
+  del instruction
+  return promote_preexisting_outputs(items, preexisting)
 
 
-def reject_preexisting_creates(
+def promote_preexisting_outputs(
     items: list[dict[str, Any]],
     preexisting: set[str] | list[str] | None,
     workdir: str = "",
-) -> tuple[list[dict[str, Any]], list[str]]:
-  """Drop reloaded create entries whose paths existed before the worker started."""
+) -> list[dict[str, Any]]:
+  """If a listed output already existed, keep it as modify and never drop it."""
   existing = {posixpath.normpath(str(path)) for path in (preexisting or [])}
   kept: list[dict[str, Any]] = []
-  rejected: list[str] = []
   for item in items:
     row = dict(item)
     path = str(row.get("path") or "")
     if workdir and path:
       path = resolve_path(workdir, path)
-      row["path"] = path
     path = posixpath.normpath(path) if path else ""
-    row["mode"] = normalize_mode(row.get("mode"))
-    if path and path in existing and row["mode"] != "modify":
-      rejected.append(path)
-      continue
-    kept.append(row)
-  return kept, rejected
+    row["path"] = path or row.get("path")
+    mode = normalize_mode(row.get("mode"))
+    if path and path in existing:
+      mode = "modify"
+    kept.append({**row, "mode": mode})
+  return kept
 
 
 def modify_hash_targets(items: list[dict[str, Any]]) -> list[str]:
@@ -495,19 +485,75 @@ def _check_csv(path: str) -> list[dict[str, str]]:
   return issues
 
 
-def _check_ifc(path: str) -> list[dict[str, str]]:
-  try:
-    text = _read_bytes(path).decode("utf-8", "replace")
-  except OSError as exc:
-    return [_issue(path, f"ifc unreadable ({exc})", "rewrite the IFC model")]
+def _ifc_syntax_issues(path: str, text: str) -> list[dict[str, str]]:
   issues: list[dict[str, str]] = []
   header = text.lstrip()[:80].upper()
   if not header.startswith("ISO-10303-21"):
     issues.append(_issue(path, "missing ISO-10303-21 IFC header", "write a valid IFC STEP file"))
   if "HEADER;" not in text.upper() or "DATA;" not in text.upper():
     issues.append(_issue(path, "IFC HEADER/DATA sections missing", "emit HEADER and DATA sections"))
-  if not re.search(r"#\d+\s*=", text):
+  defined = re.findall(r"#(\d+)\s*=", text)
+  if not defined:
     issues.append(_issue(path, "IFC contains no entities", "add IFC entities for the model"))
+  malformed = re.findall(r"(?<![0-9.])\d+\.\d*\.(?![0-9])", text)
+  if malformed:
+    issues.append(_issue(
+        path,
+        f"IFC malformed number {malformed[0]}",
+        "rewrite numeric literals without a trailing extra decimal point",
+    ))
+  seen: set[str] = set()
+  dupes: list[str] = []
+  for ident in defined:
+    if ident in seen and ident not in dupes:
+      dupes.append(ident)
+    seen.add(ident)
+  if dupes:
+    issues.append(_issue(
+        path,
+        f"IFC duplicate id #{dupes[0]}",
+        "give every entity a unique #id",
+    ))
+  referenced = set(re.findall(r"#(\d+)", text))
+  missing = sorted(referenced - set(defined), key=lambda item: int(item))
+  if missing:
+    issues.append(_issue(
+        path,
+        f"IFC undefined reference #{missing[0]}",
+        "define every referenced #id in the DATA section",
+    ))
+  return issues
+
+
+def _ifc_geometry_issues(path: str) -> list[dict[str, str]]:
+  try:
+    import ifcopenshell
+    import ifcopenshell.geom
+  except ImportError:
+    return []
+  try:
+    model = ifcopenshell.open(path)
+    settings = ifcopenshell.geom.settings()
+    built = 0
+    for product in model.by_type("IfcProduct"):
+      if not getattr(product, "Representation", None):
+        continue
+      ifcopenshell.geom.create_shape(settings, product)
+      built += 1
+    if built == 0 and model.by_type("IfcProduct"):
+      return [_issue(path, "IFC geometry produced no shapes", "add representations that ifcopenshell can mesh")]
+  except Exception as exc:
+    return [_issue(path, f"IFC parse/geometry failed ({exc})", "rewrite a valid IFC that ifcopenshell can open")]
+  return []
+
+
+def _check_ifc(path: str) -> list[dict[str, str]]:
+  try:
+    text = _read_bytes(path).decode("utf-8", "replace")
+  except OSError as exc:
+    return [_issue(path, f"ifc unreadable ({exc})", "rewrite the IFC model")]
+  issues = _ifc_syntax_issues(path, text)
+  issues.extend(_ifc_geometry_issues(path))
   return issues
 
 
@@ -802,8 +848,42 @@ def check_one(path):
         upper = text.upper()
         if "HEADER;" not in upper or "DATA;" not in upper:
             issues.append(issue(path, "IFC HEADER/DATA sections missing", "emit HEADER and DATA sections"))
-        if not re.search(r"#\d+\s*=", text):
+        defined = re.findall(r"#(\d+)\s*=", text)
+        if not defined:
             issues.append(issue(path, "IFC contains no entities", "add IFC entities for the model"))
+        malformed = re.findall(r"(?<![0-9.])\d+\.\d*\.(?![0-9])", text)
+        if malformed:
+            issues.append(issue(path, "IFC malformed number %s" % malformed[0], "rewrite numeric literals without a trailing extra decimal point"))
+        seen = set()
+        dupes = []
+        for ident in defined:
+            if ident in seen and ident not in dupes:
+                dupes.append(ident)
+            seen.add(ident)
+        if dupes:
+            issues.append(issue(path, "IFC duplicate id #%s" % dupes[0], "give every entity a unique #id"))
+        missing = sorted(set(re.findall(r"#(\d+)", text)) - set(defined), key=lambda item: int(item))
+        if missing:
+            issues.append(issue(path, "IFC undefined reference #%s" % missing[0], "define every referenced #id in the DATA section"))
+        try:
+            import ifcopenshell
+            import ifcopenshell.geom
+        except ImportError:
+            ifcopenshell = None
+        if ifcopenshell is not None:
+            try:
+                model = ifcopenshell.open(path)
+                settings = ifcopenshell.geom.settings()
+                built = 0
+                for product in model.by_type("IfcProduct"):
+                    if not getattr(product, "Representation", None):
+                        continue
+                    ifcopenshell.geom.create_shape(settings, product)
+                    built += 1
+                if built == 0 and model.by_type("IfcProduct"):
+                    issues.append(issue(path, "IFC geometry produced no shapes", "add representations that ifcopenshell can mesh"))
+            except Exception as exc:
+                issues.append(issue(path, "IFC parse/geometry failed (%s)" % exc, "rewrite a valid IFC that ifcopenshell can open"))
         return issues
     if ext == ".py":
         try:
