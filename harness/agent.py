@@ -13,9 +13,19 @@ import taskbridge
 
 from harness import config
 from harness.budget import budget_for
+from harness.stream import (
+    StreamCut,
+    StreamSilence,
+    error_payload,
+    is_bad_request,
+    is_retryable,
+    jittered_wait,
+    read_stream,
+)
 from harness.tools import ToolExecutor
 
-client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
+# Retries are owned by this loop so HTTP 400 is never replayed unchanged.
+client = openai.AsyncOpenAI(max_retries=0, timeout=1800)
 
 
 def _has_text_content(message: dict[str, Any]) -> bool:
@@ -172,22 +182,94 @@ async def recover(
     status = getattr(exc, "status_code", None)
     if status == 400 and config.CONTEXT_FULL.search(str(exc)):
       return await shorten(session, messages)
+    if is_bad_request(exc):
+      await session.log(f"model bad request (not retrying): {error_payload(exc)}")
+      return False
     wait = next(waits, None)
-    if wait is None or not (
-        status is None or status in (408, 409, 429) or status >= 500
-    ):
+    if wait is None or not is_retryable(exc):
       return False
     await _sleep_retry(
-        session, wait, until, f"model API error ({str(exc)[:160]})"
+        session,
+        jittered_wait(wait),
+        until,
+        f"model API error ({error_payload(exc)[:240]})",
     )
     return True
-  if isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError)):
+  if isinstance(
+      exc,
+      (
+          openai.APIConnectionError,
+          openai.APITimeoutError,
+          StreamCut,
+          StreamSilence,
+      ),
+  ):
     wait = next(waits, None)
     if wait is None:
       return False
-    await _sleep_retry(session, wait, until, f"model connection ({type(exc).__name__})")
+    await _sleep_retry(
+        session,
+        jittered_wait(wait),
+        until,
+        f"model stream/connection ({type(exc).__name__}: {str(exc)[:160]})",
+    )
     return True
   return False
+
+
+async def complete(
+    session: taskbridge.Session,
+    create_kwargs: dict[str, Any],
+    timeout: float | None,
+) -> Any:
+  """Stream one completion; never return a partial assistant turn."""
+  kwargs = dict(create_kwargs)
+  if config.STREAM:
+    kwargs["stream"] = True
+    kwargs["stream_options"] = {"include_usage": True}
+
+  async def _once() -> Any:
+    result = await client.chat.completions.create(**kwargs)
+    if not config.STREAM:
+      return result
+    return await read_stream(result)
+
+  if timeout is None:
+    return await _once()
+  return await asyncio.wait_for(_once(), timeout)
+
+
+async def complete_with_retries(
+    session: taskbridge.Session,
+    create_kwargs: dict[str, Any],
+    timeout: float | None,
+    until: float = 0,
+    messages: list[dict[str, Any]] | None = None,
+) -> Any:
+  """Retry transient failures; never retry HTTP 400 or keep a partial turn."""
+  history = messages if messages is not None else []
+  waits = iter(config.RETRY_WAITS)
+  while True:
+    history_len = len(history)
+    try:
+      return await complete(session, create_kwargs, timeout)
+    except (
+        openai.APIError,
+        openai.APIConnectionError,
+        openai.APITimeoutError,
+        StreamCut,
+        StreamSilence,
+        asyncio.TimeoutError,
+    ) as exc:
+      del history[history_len:]
+      if is_bad_request(exc):
+        await session.log(
+            f"HTTP 400 BadRequest (not retrying): {error_payload(exc)}"
+        )
+        raise
+      if await recover(session, history, exc, waits, until):
+        continue
+      raise
 
 
 def _tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
@@ -271,19 +353,28 @@ def _split_tool_calls(
   valid: list[dict[str, Any]] = []
   invalid: list[dict[str, Any]] = []
   for call in message.tool_calls or []:
-    fn = {
-        "name": getattr(getattr(call, "function", None), "name", None),
-        "arguments": getattr(getattr(call, "function", None), "arguments", None),
-    }
+    if isinstance(call, dict):
+      function = call.get("function") or {}
+      fn = {"name": function.get("name"), "arguments": function.get("arguments")}
+      call_id = call.get("id")
+    else:
+      fn = {
+          "name": getattr(getattr(call, "function", None), "name", None),
+          "arguments": getattr(getattr(call, "function", None), "arguments", None),
+      }
+      call_id = getattr(call, "id", None)
     if not fn["name"]:
-      invalid.append({"id": call.id or f"invalid-{len(invalid)}", "reason": "missing name"})
+      invalid.append({
+          "id": call_id or f"invalid-{len(invalid)}",
+          "reason": "missing name",
+      })
       continue
     dumped = (
         call.model_dump(exclude_none=True)
         if hasattr(call, "model_dump")
-        else {"id": call.id, "type": "function", "function": fn}
+        else {"id": call_id, "type": "function", "function": fn}
     )
-    dumped["id"] = call.id
+    dumped["id"] = call_id
     dumped["type"] = dumped.get("type") or "function"
     dumped["function"] = {
         **(dumped.get("function") or {}),
@@ -361,29 +452,42 @@ async def agent(
     }
     if reasoning_effort:
       create_kwargs["reasoning_effort"] = reasoning_effort
+    history_len = len(messages)
     try:
-      reply = await asyncio.wait_for(
-          client.chat.completions.create(**create_kwargs),
-          timeout,
-      )
+      reply = await complete(session, create_kwargs, timeout)
     except asyncio.TimeoutError:
+      del messages[history_len:]
       if wrap_up or past_stop(session):
         await session.log(f"{role}: timeout on wrap-up (turn {turn})")
         return head or session.final_message or ""
       wait = next(waits, None)
       if wait is not None and left is not None and left > until + 30:
         await session.log(f"{role}: model timeout ({timeout:.0f}s), retry")
-        await asyncio.sleep(min(wait, max(1.0, left - until)))
+        await asyncio.sleep(jittered_wait(min(wait, max(1.0, left - until))))
         continue
       if left is not None and left < until + 60:
         messages.append(dict(config.WRAP_UP))
         continue
       await session.log(f"{role}: model timeout, retry")
       continue
-    except (openai.APIError, openai.APIConnectionError, openai.APITimeoutError) as exc:
+    except (
+        openai.APIError,
+        openai.APIConnectionError,
+        openai.APITimeoutError,
+        StreamCut,
+        StreamSilence,
+    ) as exc:
+      del messages[history_len:]
+      if is_bad_request(exc):
+        await session.log(
+            f"{role}: HTTP 400 BadRequest (not retrying): {error_payload(exc)}"
+        )
+        if config.CONTEXT_FULL.search(str(exc)) and await shorten(session, messages):
+          continue
+        raise
       if await recover(session, messages, exc, waits, until):
         continue
-      await session.log(f"{role}: model failed: {str(exc)[:200]}")
+      await session.log(f"{role}: model failed: {error_payload(exc)[:400]}")
       raise
     waits = iter(config.RETRY_WAITS)
     if reply.usage:
