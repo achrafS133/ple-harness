@@ -332,6 +332,7 @@ async def solve(session: taskbridge.Session) -> str:
     gate_report = {"ok": False, "failures": []}
 
   last_verdict = ""
+  skip_polish = False
   if not stop_now() and time_for(config.WRAP_UP_SEC):
     await session.log("--- stage: blind auditor ---")
     source_list = await _list_files(session, session.workdir, exclude_work=True)
@@ -420,6 +421,17 @@ async def solve(session: taskbridge.Session) -> str:
         else verifier_verdict
     )
 
+  skip_polish = (
+      bool(gate_report.get("ok"))
+      and prompts.is_verifier_pass(last_verdict)
+      and not prompts.has_tier1_gaps(last_verdict)
+  )
+  if skip_polish:
+    await session.log(
+        "early-exit: deliverable gate and Tier-1 verification passed;"
+        " skipping optional polish rounds"
+    )
+
   constraint_rounds = 0
   while (
       prompts.has_tier1_gaps(last_verdict)
@@ -457,7 +469,8 @@ async def solve(session: taskbridge.Session) -> str:
 
   fixes = 0
   while (
-      not prompts.is_verifier_pass(last_verdict)
+      not skip_polish
+      and not prompts.is_verifier_pass(last_verdict)
       and not prompts.has_tier1_gaps(last_verdict)
       and fixes < config.MAX_FIX_ROUNDS
       and time_for(config.WRAP_UP_SEC)

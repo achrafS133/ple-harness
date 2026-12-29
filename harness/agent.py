@@ -12,28 +12,68 @@ import openai
 import taskbridge
 
 from harness import config
+from harness.budget import budget_for
 from harness.tools import ToolExecutor
 
 client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
 
+def _has_text_content(message: dict[str, Any]) -> bool:
+  content = message.get("content")
+  if isinstance(content, str):
+    return bool(content.strip())
+  if isinstance(content, list):
+    return any(
+        isinstance(block, dict)
+        and block.get("type") in ("text", "image_url")
+        and (block.get("text") or block.get("image_url"))
+        for block in content
+    )
+  return False
+
+
+def _mark_content_blocks(message: dict[str, Any]) -> dict[str, Any] | None:
+  """Put ephemeral cache_control on a valid content block, never on the message."""
+  if message.get("role") == "assistant" and message.get("tool_calls") and not _has_text_content(message):
+    return None
+  content = message.get("content")
+  if isinstance(content, str) and content:
+    return {
+        **message,
+        "content": [{
+            "type": "text",
+            "text": content,
+            "cache_control": {"type": "ephemeral"},
+        }],
+    }
+  if isinstance(content, list) and content:
+    blocks = list(content)
+    for idx in range(len(blocks) - 1, -1, -1):
+      block = blocks[idx]
+      if isinstance(block, dict) and block.get("type") in ("text", "image_url"):
+        blocks[idx] = {**block, "cache_control": {"type": "ephemeral"}}
+        return {**message, "content": blocks}
+  return None
+
+
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-  if not config.CACHE_MARK:
+  """Mark system + newest eligible message; Claude only; max 4 breakpoints."""
+  if not config.CACHE_MARK or not messages:
     return messages
-  out = list(messages)
-  for i in {0, len(out) - 1}:
-    m, content = out[i], out[i].get("content")
-    if isinstance(content, str) and content:
-      out[i] = {
-          **m,
-          "content": [{
-              "type": "text",
-              "text": content,
-              "cache_control": {"type": "ephemeral"},
-          }],
-      }
-    else:
-      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+  out = [dict(message) for message in messages]
+  used = 0
+  if out[0].get("role") == "system":
+    marked_system = _mark_content_blocks(out[0])
+    if marked_system is not None:
+      out[0] = marked_system
+      used += 1
+  for idx in range(len(out) - 1, 0, -1):
+    if used >= config.CACHE_BREAKPOINTS_MAX:
+      break
+    marked_tail = _mark_content_blocks(out[idx])
+    if marked_tail is not None:
+      out[idx] = marked_tail
+      break
   return out
 
 
@@ -66,12 +106,8 @@ def past_stop(session: taskbridge.Session) -> bool:
   return left is not None and left <= config.STOP_BEFORE_SEC
 
 
-def usage_counts(usage: Any) -> tuple[int, int, int]:
-  """Return (input_tokens, output_tokens, cache_read_tokens).
-
-  input_tokens includes cache reads and writes when the provider reports them
-  separately from uncached prompt tokens.
-  """
+def usage_parts(usage: Any) -> tuple[int, int, int, int]:
+  """Return (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)."""
   prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
   completion = int(getattr(usage, "completion_tokens", 0) or 0)
   details = getattr(usage, "prompt_tokens_details", None)
@@ -92,6 +128,12 @@ def usage_counts(usage: Any) -> tuple[int, int, int]:
     input_tokens += cache_write
   elif cache_write and cached and input_tokens == prompt and prompt < cached + cache_write:
     input_tokens = max(input_tokens, cached + cache_write)
+  return input_tokens, completion, cached, cache_write
+
+
+def usage_counts(usage: Any) -> tuple[int, int, int]:
+  """Return (input_tokens, output_tokens, cache_read_tokens)."""
+  input_tokens, completion, cached, _ = usage_parts(usage)
   return input_tokens, completion, cached
 
 
@@ -148,27 +190,60 @@ async def recover(
   return False
 
 
+def _tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
+  ids: set[str] = set()
+  for message in messages:
+    for call in message.get("tool_calls") or []:
+      if isinstance(call, dict) and call.get("id"):
+        ids.add(str(call["id"]))
+  return ids
+
+
+def compact_messages(
+    messages: list[dict[str, Any]],
+    *,
+    aggressive: bool = False,
+) -> tuple[int, int]:
+  """Compact bulky tool outputs and old images without breaking tool pairing.
+
+  Assistant tool_calls and Gemini extra_content / thought_signature fields are
+  left untouched. Tool results keep their tool_call_id.
+  """
+  keep_images = 2 if aggressive else config.MAX_CONTEXT_IMAGES
+  dropped_images = _prune_old_images(messages, keep=keep_images)
+  paired = _tool_call_ids(messages)
+  long = [
+      n
+      for n, message in enumerate(messages)
+      if message.get("role") == "tool"
+      and isinstance(message.get("content"), str)
+      and len(message["content"]) > 2 * config.CUT_KEEP
+      and (
+          not paired
+          or str(message.get("tool_call_id") or "") in paired
+      )
+  ]
+  if not long and not dropped_images:
+    return 0, 0
+  cut = long if aggressive else long[: max(1, len(long) // 2)]
+  for n in cut:
+    original = messages[n]["content"]
+    summary = original[: config.CUT_KEEP].rstrip()
+    messages[n]["content"] = (
+        f"{summary}\n[compacted tool output: {len(original)} chars;"
+        " re-run the tool if the omitted tail is needed]"
+    )
+  return len(cut), dropped_images
+
+
 async def shorten(
     session: taskbridge.Session, messages: list[dict[str, Any]]
 ) -> bool:
-  dropped_images = _prune_old_images(messages, keep=2)
-  long = [
-      n
-      for n, m in enumerate(messages)
-      if m["role"] == "tool"
-      and isinstance(m.get("content"), str)
-      and len(m["content"]) > 2 * config.CUT_KEEP
-  ]
-  if not long and not dropped_images:
+  cut, dropped_images = compact_messages(messages, aggressive=False)
+  if not cut and not dropped_images:
     return False
-  cut = long[: max(1, len(long) // 2)] if long else []
-  for n in cut:
-    messages[n]["content"] = (
-        messages[n]["content"][: config.CUT_KEEP]
-        + "\n[... cut to save context; re-run the tool if needed]"
-    )
   await session.log(
-      f"context trimmed: {len(cut)} tool result(s), {dropped_images} image(s)"
+      f"context trimmed: {cut} tool result(s), {dropped_images} image(s)"
   )
   return True
 
@@ -249,6 +324,13 @@ async def agent(
           " returning current answer"
       )
       return head or session.final_message or ""
+    budget = budget_for(session)
+    if budget.exhausted():
+      await session.log(
+          f"{role}: token cap {config.TOKEN_CAP_TOTAL} reached"
+          f" ({budget.total} counted); returning current answer"
+      )
+      return head or session.final_message or ""
     if (
         left is not None
         and left < config.TIME_CRITICAL_SEC
@@ -305,13 +387,25 @@ async def agent(
       raise
     waits = iter(config.RETRY_WAITS)
     if reply.usage:
-      input_tokens, output_tokens, cache_read = usage_counts(reply.usage)
+      input_tokens, output_tokens, cache_read, cache_write = usage_parts(reply.usage)
+      budget = budget_for(session)
+      budget.add(input_tokens, output_tokens, cache_read, cache_write)
       await session.usage(
           config.MODEL,
           input_tokens,
           output_tokens,
           cache_read,
       )
+      prompt_tokens = int(getattr(reply.usage, "prompt_tokens", 0) or 0)
+      if budget.should_compact(prompt_tokens):
+        cut, dropped = compact_messages(
+            messages, aggressive=budget.total >= config.TOKEN_COMPACT_AT
+        )
+        if cut or dropped:
+          await session.log(
+              f"{role}: compacted {cut} tool result(s), {dropped} image(s)"
+              f" | task_tokens={budget.total}"
+          )
     message = reply.choices[0].message
     cut = reply.choices[0].finish_reason == "length"
     text = head + (message.content or "")
