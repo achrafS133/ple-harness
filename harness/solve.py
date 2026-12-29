@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import shlex
 
 import taskbridge
 
@@ -77,6 +78,69 @@ async def _snapshot_files(session: taskbridge.Session, root: str) -> set[str]:
       for ln in result.get("output", "").splitlines()
       if ln.strip()
   }
+
+
+def _is_work_path(path: str) -> bool:
+  return "/_work/" in path.replace("\\", "/") or path.replace("\\", "/").endswith("/_work")
+
+
+async def _task_files(session: taskbridge.Session, root: str) -> list[str]:
+  quoted = shlex.quote(root)
+  result = await session.exec(
+      f"find {quoted} -path '*/_work/*' -prune -o -type f -print 2>/dev/null | sort || true"
+  )
+  return [
+      posixpath.normpath(ln.strip())
+      for ln in result.get("output", "").splitlines()
+      if ln.strip() and not _is_work_path(ln.strip())
+  ]
+
+
+async def backup_planner_baseline(
+    session: taskbridge.Session,
+) -> tuple[list[str], dict[str, str], str]:
+  """Copy task files and record hashes before the planner runs."""
+  files = await _task_files(session, session.workdir)
+  hashes = await _sha256sum_paths(session, files)
+  backup = posixpath.join(session.workdir, "_work", "pre_planner_backup")
+  await session.exec(f"rm -rf {shlex.quote(backup)} && mkdir -p {shlex.quote(backup)}")
+  for path in files:
+    rel = posixpath.relpath(path, session.workdir)
+    dest = posixpath.join(backup, rel)
+    await session.exec(
+        f"mkdir -p {shlex.quote(posixpath.dirname(dest))} &&"
+        f" cp -a {shlex.quote(path)} {shlex.quote(dest)}"
+    )
+  return files, hashes, backup
+
+
+async def restore_planner_workdir(
+    session: taskbridge.Session,
+    before_files: list[str],
+    before_hashes: dict[str, str],
+    backup: str,
+) -> tuple[list[str], list[str]]:
+  """Restore files the planner changed and delete files it created."""
+  after_files = await _task_files(session, session.workdir)
+  after_hashes = await _sha256sum_paths(session, after_files)
+  before_set = set(before_files)
+  changed = [
+      path for path in before_files
+      if after_hashes.get(path) != before_hashes.get(path)
+  ]
+  created = [path for path in after_files if path not in before_set]
+  for path in changed:
+    rel = posixpath.relpath(path, session.workdir)
+    src = posixpath.join(backup, rel)
+    await session.log(f"planner changed {path}; restoring pre-planner copy")
+    await session.exec(
+        f"mkdir -p {shlex.quote(posixpath.dirname(path))} &&"
+        f" cp -a {shlex.quote(src)} {shlex.quote(path)}"
+    )
+  for path in created:
+    await session.log(f"planner created {path}; removing it")
+    await session.exec(f"rm -f {shlex.quote(path)}")
+  return changed, created
 
 
 async def _write_manifest(
@@ -228,13 +292,22 @@ async def _run_constraint_check(
   measure_path = posixpath.join(session.workdir, "_work", "constraints", "measure.py")
   measurements: list[dict] = []
   try:
-    measured = await session.exec(f"python3 {measure_path}")
-    payload = json.loads((measured.get("output") or "").strip().splitlines()[-1])
+    measured = await session.exec(f"python3 {shlex.quote(measure_path)}")
+    if measured.get("exit_code") not in (0, None):
+      reason = (
+          "measure.py crashed: "
+          + str(measured.get("output") or f"exit {measured.get('exit_code')}")[:400]
+      )
+      await session.log(reason)
+      return constraints.unverified_report(reason, report)
+    payload = constraints.parse_measure_payload(str(measured.get("output") or ""))
     rows = payload.get("results") if isinstance(payload, dict) else payload
     if isinstance(rows, list):
       measurements = [row for row in rows if isinstance(row, dict)]
-  except (taskbridge.TaskError, ValueError, IndexError):
-    measurements = []
+  except (taskbridge.TaskError, ValueError, IndexError, json.JSONDecodeError) as exc:
+    reason = f"measure.py crashed: {exc}"
+    await session.log(reason)
+    return constraints.unverified_report(reason, report)
   return constraints.merge_measurements(report, measurements)
 
 
@@ -313,6 +386,11 @@ async def solve(session: taskbridge.Session) -> str:
     calc_list = await _calc_manifest(session, read_executor)
     calc_log = await _calc_log_excerpt(session)
     body = _review_body(task, plan, summary_text, calc_list, calc_log)
+    checklist = constraints.extract_hard_constraints(task)
+    if checklist:
+      body += "\n\n## Hard constraint checklist\n" + "\n".join(
+          f"- {item}" for item in checklist
+      )
     return body, calc_list, calc_log
 
   async def run_verifier(
@@ -434,10 +512,15 @@ async def solve(session: taskbridge.Session) -> str:
   if stop_now():
     return _done_text(session)
 
+  planner_backup: tuple[list[str], dict[str, str], str] | None = None
   if trivial:
     await session.log("--- stage: planner skipped (trivial task) ---")
     plan = prompts.fallback_plan(task, session.workdir)
   else:
+    try:
+      planner_backup = await backup_planner_baseline(session)
+    except taskbridge.TaskError as exc:
+      await session.log(f"pre-planner backup skipped: {exc}")
     await session.log("--- stage: planner ---")
     plan = await agent(
         session,
@@ -458,6 +541,11 @@ async def solve(session: taskbridge.Session) -> str:
     if not (plan or "").strip():
       plan = prompts.fallback_plan(task, session.workdir)
       await session.log("planner returned an empty plan; using fallback plan")
+    if planner_backup is not None:
+      try:
+        await restore_planner_workdir(session, *planner_backup)
+      except taskbridge.TaskError as exc:
+        await session.log(f"planner file restore skipped: {exc}")
     await session.log(f"plan preview: {plan[:800]}")
   manifest_items = deliverables.select_deliverables(
       task, plan, session.workdir, preexisting

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import zipfile
@@ -140,28 +141,52 @@ def check_hard_constraints(
   }
 
 
+def parse_measure_payload(text: str) -> Any:
+  """Parse measure.py JSON, including pretty-printed multi-line output."""
+  blob = (text or "").strip()
+  if not blob:
+    raise ValueError("empty measure.py output")
+  try:
+    return json.loads(blob)
+  except json.JSONDecodeError:
+    starts = [idx for idx in (blob.find("{"), blob.find("[")) if idx >= 0]
+    if not starts:
+      raise
+    return json.loads(blob[min(starts) :])
+
+
+def _normalize_measurement(row: dict[str, Any]) -> dict[str, Any] | None:
+  constraint = str(row.get("constraint") or "").strip()
+  if not constraint:
+    return None
+  status = str(row.get("status") or "unverified").lower()
+  if status not in {"pass", "fail", "unverified"}:
+    status = "unverified"
+  return {
+      "constraint": constraint,
+      "status": status,
+      "evidence": str(row.get("evidence") or "measured from the reopened deliverable"),
+  }
+
+
 def merge_measurements(
     report: dict[str, Any],
     measurements: list[dict[str, Any]] | None,
 ) -> dict[str, Any]:
-  """Overlay verifier script measurements; anything unmatched stays unverified."""
-  measured = {
-      str(row.get("constraint") or ""): row
-      for row in (measurements or [])
-      if isinstance(row, dict) and row.get("constraint")
-  }
-  results = []
+  """Keep every measure.py row. Extracted sentences are only a leftover checklist."""
+  results: list[dict[str, Any]] = []
+  measured_keys: set[str] = set()
+  for row in measurements or []:
+    if not isinstance(row, dict):
+      continue
+    normalized = _normalize_measurement(row)
+    if not normalized:
+      continue
+    results.append(normalized)
+    measured_keys.add(normalized["constraint"])
   for row in report.get("results") or []:
     key = str(row.get("constraint") or "")
-    hit = measured.get(key)
-    status = str((hit or {}).get("status") or "").lower()
-    if hit and status in {"pass", "fail", "unverified"}:
-      results.append({
-          "constraint": key,
-          "status": status,
-          "evidence": str(hit.get("evidence") or "measured from the reopened deliverable"),
-      })
-    else:
+    if key and key not in measured_keys:
       results.append({
           "constraint": key,
           "status": "unverified",
@@ -184,6 +209,32 @@ def merge_measurements(
       "results": results,
       "unverified": unverified,
       "failures": failed,
+  }
+
+
+def unverified_report(reason: str, report: dict[str, Any] | None = None) -> dict[str, Any]:
+  """Mark constraints unverified after a measurement script crash or parse error."""
+  base = dict(report or {})
+  results = []
+  for row in base.get("results") or []:
+    results.append({
+        "constraint": str(row.get("constraint") or "hard constraints from the task"),
+        "status": "unverified",
+        "evidence": reason,
+    })
+  if not results:
+    results = [{
+        "constraint": "hard constraints from the task",
+        "status": "unverified",
+        "evidence": reason,
+    }]
+  return {
+      "ok": False,
+      "status": "unverified",
+      "checked": base.get("checked") or [],
+      "results": results,
+      "unverified": results,
+      "failures": [],
   }
 
 

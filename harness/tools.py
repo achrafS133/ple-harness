@@ -104,7 +104,6 @@ def detect_image_mime(data: bytes, path: str) -> str | None:
 
 _PLANNER_WRITE_RE = re.compile(
     r"(^|[;&|]\s*|\s)(rm|mv|cp|chmod|chown|truncate|tee|dd|install|mkdir|touch)\b"
-    r"|sed\s+-i\b"
     r"|(?<![0-9>/])>{1,2}(?!\s*/dev/null)",
     re.I,
 )
@@ -112,6 +111,21 @@ _PY_WRITE_RE = re.compile(
     r"open\s*\([^)]*['\"]w|write_text|write_bytes|\.write\s*\(|Path\([^)]*\)\.write",
     re.I,
 )
+_PY_SCRIPT_RE = re.compile(
+    r"\bpython3?\b(?:\s+-[^\s]+)*\s+(?!-c\b)(?:[^\s;|&]*[/\\])?[^\s;|&]+\.py\b",
+    re.I,
+)
+_SED_INPLACE_RE = re.compile(
+    r"(?:^|\s)(?:-[A-Za-z]*i[A-Za-z.]*|--in-place)\b",
+    re.I,
+)
+
+
+def _sed_writes_in_place(command: str) -> bool:
+  for match in re.finditer(r"\bsed\b([^;|&]*)", command, re.I):
+    if _SED_INPLACE_RE.search(match.group(1) or ""):
+      return True
+  return False
 
 
 def planner_bash_error(command: str) -> str:
@@ -119,7 +133,12 @@ def planner_bash_error(command: str) -> str:
   text = command.strip()
   if not text:
     return "error: bash requires non-empty command"
-  if _PLANNER_WRITE_RE.search(text) or _PY_WRITE_RE.search(text):
+  if (
+      _PLANNER_WRITE_RE.search(text)
+      or _PY_WRITE_RE.search(text)
+      or _PY_SCRIPT_RE.search(text)
+      or _sed_writes_in_place(text)
+  ):
     return "error: planner bash may inspect files only; do not create or write files"
   return ""
 

@@ -152,11 +152,11 @@ Do not PASS if Tier 1 might be wrong. When in doubt, fail Tier 1 and require evi
 
 **Hard-constraint measurement (required):**
 1. Read the task and every brief/input file named in it.
-2. List each hard constraint from the task.
+2. Use the extracted hard-constraint sentences only as a checklist.
 3. Re-open every final deliverable from disk.
 4. Write `{workdir}/_work/constraints/measure.py` that measures each listed constraint from those reopened files and prints JSON:
    `{{"results": [{{"constraint": "...", "status": "pass"|"fail"|"unverified", "evidence": "..."}}]}}`
-5. Run that script. Any constraint the script does not measure is unverified, never passed.
+5. Run that script. Measured rows are authoritative even if the wording differs from the checklist. Any constraint the script does not measure is unverified, never passed.
 
 {discipline_checks}
 

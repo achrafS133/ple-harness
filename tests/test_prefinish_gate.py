@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,10 +27,12 @@ from harness.constraints import (
     extract_hard_constraints,
     is_trivial_task,
     merge_measurements,
+    parse_measure_payload,
 )
 from harness.prompts import fallback_plan, has_tier1_gaps
 from harness.stream import is_daily_quota, retry_delay_seconds
 from harness.deliverables import evaluate_manifest, select_deliverables
+from harness.solve import _run_constraint_check, backup_planner_baseline, restore_planner_workdir
 from harness.tools import ToolExecutor, planner_bash_error
 
 
@@ -80,6 +83,11 @@ def test_planner_tools_block_writes_and_turn_cap_is_configured():
   blocked = planner_bash_error("echo out > output/model.ifc")
   assert blocked.startswith("error:")
   assert planner_bash_error("sed -i 's/a/b/' output/model.ifc").startswith("error:")
+  assert planner_bash_error("sed -n -i 's/a/b/' output/model.ifc").startswith("error:")
+  assert planner_bash_error("sed --in-place 's/a/b/' output/model.ifc").startswith("error:")
+  assert planner_bash_error("sed -n 's/a/b/p' docs/readme.txt") == ""
+  assert planner_bash_error("python3 build.py").startswith("error:")
+  assert planner_bash_error("python3 scripts/build.py").startswith("error:")
   assert config.PLANNER_MAX_TURNS >= 1
 
   class _Session:
@@ -185,6 +193,106 @@ def test_unverified_constraints_do_not_count_as_tier1_gaps(tmp_path: Path):
   gaps = constraint_gaps_block(failed)
   assert gaps.startswith("CONSTRAINT GAPS:")
   assert has_tier1_gaps(gaps) is True
+
+
+def test_paraphrased_measure_failure_starts_fix_round(tmp_path: Path):
+  path = tmp_path / "output" / "summary.csv"
+  _write(path, "height_m,6.5\n")
+  report = check_hard_constraints("The height must not exceed 5.0.", [str(path)])
+  merged = merge_measurements(
+      report,
+      [{
+          "constraint": "peak height is over the stated limit",
+          "status": "fail",
+          "evidence": "reopened file shows 6.5",
+      }],
+  )
+  assert any(
+      row["constraint"] == "peak height is over the stated limit"
+      for row in merged["failures"]
+  )
+  last_verdict = "PASS\n" + constraint_gaps_block(merged)
+  assert has_tier1_gaps(last_verdict) is True
+  pretty = """
+{
+  "results": [
+    {
+      "constraint": "peak height is over the stated limit",
+      "status": "fail",
+      "evidence": "reopened file shows 6.5"
+    }
+  ]
+}
+"""
+  payload = parse_measure_payload(pretty)
+  assert payload["results"][0]["status"] == "fail"
+
+
+class _LocalSession:
+  def __init__(self, workdir: Path):
+    self.workdir = str(workdir)
+    self.logs: list[str] = []
+
+  async def log(self, message: str) -> None:
+    self.logs.append(message)
+
+  async def write_file(self, path: str, data) -> int:
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    dest.write_bytes(raw)
+    return len(raw)
+
+  async def exec(self, command: str, timeout_sec: int = 120) -> dict:
+    proc = subprocess.run(
+        ["bash", "-lc", command],
+        cwd=self.workdir,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+    )
+    return {
+        "exit_code": proc.returncode,
+        "output": (proc.stdout or "") + (proc.stderr or ""),
+    }
+
+
+def test_measure_script_crash_logs_and_reports_unverified(tmp_path: Path):
+  session = _LocalSession(tmp_path)
+  out = tmp_path / "output" / "summary.csv"
+  _write(out, "height_m,4.2\n")
+  measure = tmp_path / "_work" / "constraints" / "measure.py"
+  _write(measure, "raise SystemExit('boom')\n")
+  report = asyncio.run(
+      _run_constraint_check(
+          session,
+          "The height must not exceed 5.0.",
+          [str(out)],
+      )
+  )
+  assert report["status"] == "unverified"
+  assert not report["failures"]
+  assert all(row["status"] == "unverified" for row in report["results"])
+  assert any("measure.py crashed" in line for line in session.logs)
+
+
+def test_planner_hash_restore_reverts_changed_and_new_files(tmp_path: Path):
+  session = _LocalSession(tmp_path)
+  original = tmp_path / "inputs" / "brief.md"
+  _write(original, "keep me\n")
+  before_files, before_hashes, backup = asyncio.run(backup_planner_baseline(session))
+  original.write_text("changed by planner\n", encoding="utf-8")
+  created = tmp_path / "output" / "scratch.txt"
+  _write(created, "new file\n")
+  changed, new = asyncio.run(
+      restore_planner_workdir(session, before_files, before_hashes, backup)
+  )
+  assert original.read_text(encoding="utf-8") == "keep me\n"
+  assert not created.exists()
+  assert any(path.endswith("brief.md") for path in changed)
+  assert any(path.endswith("scratch.txt") for path in new)
+  assert any("planner changed" in line for line in session.logs)
+  assert any("planner created" in line for line in session.logs)
 
 
 class _QuotaSession:
@@ -449,30 +557,46 @@ def test_agent_honors_max_turns(monkeypatch):
   class _Exec:
     calc_runs = 0
 
+    def __init__(self):
+      self.ran = []
+
     async def run_tool(self, fn):
+      self.ran.append(fn)
       return "ok"
 
     def pop_pending_images(self):
       return []
 
   seen_tools = []
+  seen_choice = []
+  executor = _Exec()
 
   async def fake_complete_last(session, create_kwargs, timeout):
     seen_tools.append(create_kwargs.get("tools"))
+    seen_choice.append(create_kwargs.get("tool_choice"))
     if calls["n"] == 0:
       return await fake_complete(session, create_kwargs, timeout)
     calls["n"] += 1
     message = SimpleNamespace(
         content="## Plan\n```json\n{\"deliverables\": []}\n```",
-        tool_calls=None,
+        tool_calls=[{
+            "id": "c2",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+        }],
         model_dump=lambda exclude_none=True: {
             "role": "assistant",
             "content": "## Plan\n```json\n{\"deliverables\": []}\n```",
+            "tool_calls": [{
+                "id": "c2",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+            }],
         },
     )
     return SimpleNamespace(
         usage=SimpleNamespace(prompt_tokens=3, completion_tokens=1),
-        choices=[SimpleNamespace(message=message, finish_reason="stop")],
+        choices=[SimpleNamespace(message=message, finish_reason="tool_calls")],
     )
 
   monkeypatch.setattr(agent, "complete", fake_complete_last)
@@ -483,13 +607,15 @@ def test_agent_honors_max_turns(monkeypatch):
           [{"role": "user", "content": "plan"}],
           [{"type": "function", "function": {"name": "read_file"}}],
           0,
-          _Exec(),
+          executor,
           role="planner",
           max_turns=2,
           last_turn_prompt="Reply with the final plan and JSON deliverables list.",
       )
   )
   assert calls["n"] == 2
-  assert seen_tools[-1] is None
+  assert seen_tools[-1] == [{"type": "function", "function": {"name": "read_file"}}]
+  assert seen_choice[-1] == "none"
+  assert len(executor.ran) == 1
   assert "deliverables" in text
   assert fallback_plan("Write output/hello.txt with the word ready.", "/app").strip()

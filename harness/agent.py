@@ -481,7 +481,7 @@ async def agent(
     if wrap_up and messages[-1:] != [config.WRAP_UP]:
       messages.append(dict(config.WRAP_UP))
     timeout = _call_timeout(left, until, wrap_up or last_allowed)
-    active_tools = None if last_allowed else tool_list
+    active_tools = tool_list
     active_choice = "none" if last_allowed else tool_choice
     create_kwargs: dict[str, Any] = {
         "model": config.MODEL,
