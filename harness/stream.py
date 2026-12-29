@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 from typing import Any
 
 from harness import config
@@ -102,6 +103,19 @@ def status_code(exc: BaseException) -> int | None:
 
 def is_bad_request(exc: BaseException) -> bool:
   return status_code(exc) == 400
+
+
+_DAILY_QUOTA_RE = re.compile(
+    r"daily|per[- ]day|quota|resource.?exhausted|exceeded your current",
+    re.I,
+)
+
+
+def is_daily_quota(exc: BaseException) -> bool:
+  if status_code(exc) != 429:
+    return False
+  text = f"{error_payload(exc)} {exc}"
+  return bool(_DAILY_QUOTA_RE.search(text))
 
 
 def is_retryable(exc: BaseException) -> bool:

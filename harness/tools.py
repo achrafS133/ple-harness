@@ -102,6 +102,16 @@ def detect_image_mime(data: bytes, path: str) -> str | None:
   return _IMAGE_EXTS.get(ext)
 
 
+def planner_bash_error(command: str) -> str:
+  """Reject planner bash that writes files or creates deliverables."""
+  text = command.strip()
+  if not text:
+    return "error: bash requires non-empty command"
+  if _AUDIT_WRITE_RE.search(text):
+    return "error: planner bash may inspect files only; do not create or write files"
+  return ""
+
+
 def audit_bash_error(command: str) -> str:
   """Reject auditor bash that writes outside /tmp/audit_calcs."""
   text = command.strip()
@@ -199,11 +209,13 @@ class ToolExecutor:
       mcp: MCPBridge | None = None,
       read_only_only: bool = False,
       audit_only: bool = False,
+      planner_only: bool = False,
   ):
     self.session = session
     self.mcp = mcp
-    self.read_only_only = read_only_only or audit_only
+    self.read_only_only = read_only_only or audit_only or planner_only
     self.audit_only = audit_only
+    self.planner_only = planner_only
     self.calc_runs = 0
     self.image_reads = 0
     self._pending_images: list[dict[str, Any]] = []
@@ -276,6 +288,10 @@ class ToolExecutor:
         if not command or not str(command).strip():
           return "error: bash requires non-empty command"
         command = str(command)
+        if self.planner_only:
+          blocked = planner_bash_error(command)
+          if blocked:
+            return blocked
         if self.audit_only:
           blocked = audit_bash_error(command)
           if blocked:

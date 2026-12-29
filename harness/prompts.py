@@ -108,7 +108,7 @@ End the plan with a fenced JSON block listing only files the worker must create 
 ```json
 {{"deliverables": [{{"path": "relative/or/absolute/output.ext", "mode": "create"}}, {{"path": "existing/input.ext", "mode": "modify"}}]}}
 ```
-Plain path strings are treated as `"create"`. Mark a pre-existing file `"modify"` only when the worker must change that file. Do not list other provided input files.
+Plain path strings are treated as `"create"`. If you list a file that already exists, it will be treated as `"modify"` and its content must change. Do not list provided input files that are not outputs. Do not create deliverables or write any file.
 {mcp}"""
 
 WORKER = """Licensed-practice engineer in a Linux container (no internet). Bash starts in {workdir}.{mcp}
