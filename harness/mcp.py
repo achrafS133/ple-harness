@@ -63,6 +63,24 @@ MCP_DIRECT = """
 
 The task also offers its own tools (the functions named <server>__<tool>)."""
 
+_READ_ONLY_TOOL_RE = re.compile(
+    r"^(get|list|read|query|search|inspect|describe|check|stat|view|find|"
+    r"measure|show|fetch|dump|count|lookup|validate|verify)(_|$|-)",
+    re.I,
+)
+
+
+def is_read_only_tool(tool_def: dict[str, Any]) -> bool:
+  """Return True if an MCP tool looks safe for read-only inspection."""
+  name = str(tool_def.get("name") or "")
+  if _READ_ONLY_TOOL_RE.search(name):
+    return True
+  annotations = tool_def.get("annotations") or {}
+  if isinstance(annotations, dict) and annotations.get("readOnlyHint") is True:
+    return True
+  return False
+
+
 MCP_CATALOG = """
 
 The task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call \
@@ -116,6 +134,7 @@ class MCPBridge:
   def __init__(self, session: taskbridge.Session):
     self.session = session
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+    self.read_only_mcp: set[str] = set()
     self.use_catalog = False
     self._worker_extra: list[dict[str, Any]] = []
 
@@ -130,7 +149,10 @@ class MCPBridge:
         continue
       for t in server.tools:
         name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
-        self.mcp[unique_name(name, self.mcp)] = (server, t)
+        registered = unique_name(name, self.mcp)
+        self.mcp[registered] = (server, t)
+        if is_read_only_tool(t):
+          self.read_only_mcp.add(registered)
       await self.session.log(
           f"MCP server {server.name}: {len(server.tools)} tools"
       )
@@ -181,6 +203,17 @@ class MCPBridge:
     if self.use_catalog:
       return list(MCP_META_TOOLS)
     return list(self._worker_extra)
+
+  def read_only_tool_defs(self) -> list[dict[str, Any]]:
+    if not self.mcp:
+      return []
+    if self.use_catalog:
+      return list(MCP_META_TOOLS)
+    return [
+        item
+        for item in self._worker_extra
+        if item.get("function", {}).get("name") in self.read_only_mcp
+    ]
 
   def find_mcp(self, query: str) -> str:
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]

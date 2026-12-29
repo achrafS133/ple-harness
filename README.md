@@ -87,13 +87,15 @@ Each task connection runs the same pipeline in `harness/solve.py`:
 | Step | Stage | What happens |
 |------|--------|----------------|
 | 1 | **Setup** | Connect task MCP servers; create `_work/calcs/` and seed `log.md`. |
-| 2 | **Planner** | Read-only exploration; plan deliverables, Tier-1 checks, and calc scripts. |
-| 3 | **Worker** | Write scripts and deliverables; run `python3`; append rows to `log.md`. |
+| 2 | **Planner** | Read-only exploration; plan deliverables, Tier-1 checks, and calc scripts. Parsed output paths are stored in `_work/deliverables.json`. |
+| 3 | **Worker** | Early-draft every required deliverable, then refine in place; run `python3`; append rows to `log.md`. |
 | 4 | **Self-check** | Re-read deliverables and log; align numbers with scripts and plan. |
-| 5 | **Verifier** | Tiered review (constraints → completeness → quality); structured gap lines. |
-| 6 | **Numerical pass** | Units, rounding, and script vs deliverable consistency (`NUMERICAL GAPS`). |
-| 7 | **Fix loops** | Worker applies `fix=` actions; Tier-1/numerical gaps block lower-tier polish. |
-| 8 | **Summarizer** | Grader-facing `final_message`: constraints table, key calculations, checklist. |
+| 5 | **Deliverable gate** | Deterministic path/format checks (zip, xlsx/csv, ifc, docx/pdf, py). Missing or broken files trigger up to 2 completion-repair rounds. |
+| 6 | **Blind auditor** | Fresh-context Tier-1 audit of sources + deliverables only; up to 2 targeted repair rounds. |
+| 7 | **Verifier** | Tiered review (constraints → completeness → quality); structured gap lines. |
+| 8 | **Numerical pass** | Units, rounding, and script vs deliverable consistency (`NUMERICAL GAPS`). |
+| 9 | **Fix loops** | Worker applies `fix=` actions; Tier-1/numerical gaps block lower-tier polish. |
+| 10 | **Summarizer** | Grader-facing `final_message`: constraints table, key calculations, checklist. A hard `STOP_BEFORE_SEC = 90` cutoff returns `done` instead of timing out. |
 
 Time is budgeted per stage (`PLAN_SHARE`, `CHECK_SHARE`, wrap-up windows). The shared **`agent.py`** loop handles retries, context trimming, tool errors, and low-clock nudges.
 

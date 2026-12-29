@@ -12,37 +12,149 @@ import openai
 import taskbridge
 
 from harness import config
+from harness.budget import budget_for
+from harness.stream import (
+    StreamCut,
+    StreamSilence,
+    error_payload,
+    is_bad_request,
+    is_retryable,
+    jittered_wait,
+    read_stream,
+)
 from harness.tools import ToolExecutor
 
-client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
+# Retries are owned by this loop so HTTP 400 is never replayed unchanged.
+client = openai.AsyncOpenAI(max_retries=0, timeout=1800)
+
+
+def _has_text_content(message: dict[str, Any]) -> bool:
+  content = message.get("content")
+  if isinstance(content, str):
+    return bool(content.strip())
+  if isinstance(content, list):
+    return any(
+        isinstance(block, dict)
+        and block.get("type") in ("text", "image_url")
+        and (block.get("text") or block.get("image_url"))
+        for block in content
+    )
+  return False
+
+
+def _mark_content_blocks(message: dict[str, Any]) -> dict[str, Any] | None:
+  """Put ephemeral cache_control on a valid content block, never on the message."""
+  if message.get("role") == "assistant" and message.get("tool_calls") and not _has_text_content(message):
+    return None
+  content = message.get("content")
+  if isinstance(content, str) and content:
+    return {
+        **message,
+        "content": [{
+            "type": "text",
+            "text": content,
+            "cache_control": {"type": "ephemeral"},
+        }],
+    }
+  if isinstance(content, list) and content:
+    blocks = list(content)
+    for idx in range(len(blocks) - 1, -1, -1):
+      block = blocks[idx]
+      if isinstance(block, dict) and block.get("type") in ("text", "image_url"):
+        blocks[idx] = {**block, "cache_control": {"type": "ephemeral"}}
+        return {**message, "content": blocks}
+  return None
 
 
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-  if not config.CACHE_MARK:
+  """Mark system + newest eligible message; Claude only; max 4 breakpoints."""
+  if not config.CACHE_MARK or not messages:
     return messages
-  out = list(messages)
-  for i in {0, len(out) - 1}:
-    m, content = out[i], out[i].get("content")
-    if isinstance(content, str) and content:
-      out[i] = {
-          **m,
-          "content": [{
-              "type": "text",
-              "text": content,
-              "cache_control": {"type": "ephemeral"},
-          }],
-      }
-    else:
-      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+  out = [dict(message) for message in messages]
+  used = 0
+  if out[0].get("role") == "system":
+    marked_system = _mark_content_blocks(out[0])
+    if marked_system is not None:
+      out[0] = marked_system
+      used += 1
+  for idx in range(len(out) - 1, 0, -1):
+    if used >= config.CACHE_BREAKPOINTS_MAX:
+      break
+    marked_tail = _mark_content_blocks(out[idx])
+    if marked_tail is not None:
+      out[idx] = marked_tail
+      break
   return out
+
+
+def _prune_old_images(
+    messages: list[dict[str, Any]], keep: int
+) -> int:
+  image_locs: list[tuple[int, int]] = []
+  for mi, message in enumerate(messages):
+    content = message.get("content")
+    if not isinstance(content, list):
+      continue
+    for bi, block in enumerate(content):
+      if isinstance(block, dict) and block.get("type") == "image_url":
+        image_locs.append((mi, bi))
+  overflow = len(image_locs) - max(0, keep)
+  if overflow <= 0:
+    return 0
+  for mi, bi in image_locs[:overflow]:
+    content = list(messages[mi]["content"])
+    content[bi] = {
+        "type": "text",
+        "text": "[earlier image omitted to save context; re-run read_image if needed]",
+    }
+    messages[mi] = {**messages[mi], "content": content}
+  return overflow
+
+
+def past_stop(session: taskbridge.Session) -> bool:
+  left = session.time_left()
+  return left is not None and left <= config.STOP_BEFORE_SEC
+
+
+def usage_parts(usage: Any) -> tuple[int, int, int, int]:
+  """Return (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)."""
+  prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+  completion = int(getattr(usage, "completion_tokens", 0) or 0)
+  details = getattr(usage, "prompt_tokens_details", None)
+  cached = int(getattr(details, "cached_tokens", 0) or 0) if details else 0
+  cache_write = int(getattr(usage, "cache_creation_input_tokens", 0) or 0)
+  if details:
+    cache_write = cache_write or int(
+        getattr(details, "cache_write_tokens", 0) or 0
+    )
+    cache_write = cache_write or int(
+        getattr(details, "cache_creation_tokens", 0) or 0
+    )
+  input_tokens = prompt
+  # Some providers report prompt_tokens as uncached input only.
+  if cached and prompt < cached:
+    input_tokens = prompt + cached
+  if cache_write and input_tokens < prompt + cache_write and prompt < cache_write:
+    input_tokens += cache_write
+  elif cache_write and cached and input_tokens == prompt and prompt < cached + cache_write:
+    input_tokens = max(input_tokens, cached + cache_write)
+  return input_tokens, completion, cached, cache_write
+
+
+def usage_counts(usage: Any) -> tuple[int, int, int]:
+  """Return (input_tokens, output_tokens, cache_read_tokens)."""
+  input_tokens, completion, cached, _ = usage_parts(usage)
+  return input_tokens, completion, cached
 
 
 def _call_timeout(left: float | None, until: float, wrap_up: bool) -> float | None:
   if left is None:
     return None
+  reserve = config.STOP_BEFORE_SEC
+  usable = max(1.0, left - reserve)
   if wrap_up:
-    return max(1.0, min(config.WRAP_UP_SEC, left))
-  return max(1.0, left - until)
+    return max(1.0, min(config.WRAP_UP_SEC, usable))
+  return max(1.0, min(usable, left - until if left > until else usable))
 
 
 async def _sleep_retry(
@@ -70,41 +182,151 @@ async def recover(
     status = getattr(exc, "status_code", None)
     if status == 400 and config.CONTEXT_FULL.search(str(exc)):
       return await shorten(session, messages)
+    if is_bad_request(exc):
+      await session.log(f"model bad request (not retrying): {error_payload(exc)}")
+      return False
     wait = next(waits, None)
-    if wait is None or not (
-        status is None or status in (408, 409, 429) or status >= 500
-    ):
+    if wait is None or not is_retryable(exc):
       return False
     await _sleep_retry(
-        session, wait, until, f"model API error ({str(exc)[:160]})"
+        session,
+        jittered_wait(wait),
+        until,
+        f"model API error ({error_payload(exc)[:240]})",
     )
     return True
-  if isinstance(exc, (openai.APIConnectionError, openai.APITimeoutError)):
+  if isinstance(
+      exc,
+      (
+          openai.APIConnectionError,
+          openai.APITimeoutError,
+          StreamCut,
+          StreamSilence,
+      ),
+  ):
     wait = next(waits, None)
     if wait is None:
       return False
-    await _sleep_retry(session, wait, until, f"model connection ({type(exc).__name__})")
+    await _sleep_retry(
+        session,
+        jittered_wait(wait),
+        until,
+        f"model stream/connection ({type(exc).__name__}: {str(exc)[:160]})",
+    )
     return True
   return False
+
+
+async def complete(
+    session: taskbridge.Session,
+    create_kwargs: dict[str, Any],
+    timeout: float | None,
+) -> Any:
+  """Stream one completion; never return a partial assistant turn."""
+  kwargs = dict(create_kwargs)
+  if config.STREAM:
+    kwargs["stream"] = True
+    kwargs["stream_options"] = {"include_usage": True}
+
+  async def _once() -> Any:
+    result = await client.chat.completions.create(**kwargs)
+    if not config.STREAM:
+      return result
+    return await read_stream(result)
+
+  if timeout is None:
+    return await _once()
+  return await asyncio.wait_for(_once(), timeout)
+
+
+async def complete_with_retries(
+    session: taskbridge.Session,
+    create_kwargs: dict[str, Any],
+    timeout: float | None,
+    until: float = 0,
+    messages: list[dict[str, Any]] | None = None,
+) -> Any:
+  """Retry transient failures; never retry HTTP 400 or keep a partial turn."""
+  history = messages if messages is not None else []
+  waits = iter(config.RETRY_WAITS)
+  while True:
+    history_len = len(history)
+    try:
+      return await complete(session, create_kwargs, timeout)
+    except (
+        openai.APIError,
+        openai.APIConnectionError,
+        openai.APITimeoutError,
+        StreamCut,
+        StreamSilence,
+        asyncio.TimeoutError,
+    ) as exc:
+      del history[history_len:]
+      if is_bad_request(exc):
+        await session.log(
+            f"HTTP 400 BadRequest (not retrying): {error_payload(exc)}"
+        )
+        raise
+      if await recover(session, history, exc, waits, until):
+        continue
+      raise
+
+
+def _tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
+  ids: set[str] = set()
+  for message in messages:
+    for call in message.get("tool_calls") or []:
+      if isinstance(call, dict) and call.get("id"):
+        ids.add(str(call["id"]))
+  return ids
+
+
+def compact_messages(
+    messages: list[dict[str, Any]],
+    *,
+    aggressive: bool = False,
+) -> tuple[int, int]:
+  """Compact bulky tool outputs and old images without breaking tool pairing.
+
+  Assistant tool_calls and Gemini extra_content / thought_signature fields are
+  left untouched. Tool results keep their tool_call_id.
+  """
+  keep_images = 2 if aggressive else config.MAX_CONTEXT_IMAGES
+  dropped_images = _prune_old_images(messages, keep=keep_images)
+  paired = _tool_call_ids(messages)
+  long = [
+      n
+      for n, message in enumerate(messages)
+      if message.get("role") == "tool"
+      and isinstance(message.get("content"), str)
+      and len(message["content"]) > 2 * config.CUT_KEEP
+      and (
+          not paired
+          or str(message.get("tool_call_id") or "") in paired
+      )
+  ]
+  if not long and not dropped_images:
+    return 0, 0
+  cut = long if aggressive else long[: max(1, len(long) // 2)]
+  for n in cut:
+    original = messages[n]["content"]
+    summary = original[: config.CUT_KEEP].rstrip()
+    messages[n]["content"] = (
+        f"{summary}\n[compacted tool output: {len(original)} chars;"
+        " re-run the tool if the omitted tail is needed]"
+    )
+  return len(cut), dropped_images
 
 
 async def shorten(
     session: taskbridge.Session, messages: list[dict[str, Any]]
 ) -> bool:
-  long = [
-      n
-      for n, m in enumerate(messages)
-      if m["role"] == "tool" and len(m["content"]) > 2 * config.CUT_KEEP
-  ]
-  if not long:
+  cut, dropped_images = compact_messages(messages, aggressive=False)
+  if not cut and not dropped_images:
     return False
-  cut = long[: max(1, len(long) // 2)]
-  for n in cut:
-    messages[n]["content"] = (
-        messages[n]["content"][: config.CUT_KEEP]
-        + "\n[... cut to save context; re-run the tool if needed]"
-    )
-  await session.log(f"context full: trimmed {len(cut)} tool result(s)")
+  await session.log(
+      f"context trimmed: {cut} tool result(s), {dropped_images} image(s)"
+  )
   return True
 
 
@@ -131,20 +353,35 @@ def _split_tool_calls(
   valid: list[dict[str, Any]] = []
   invalid: list[dict[str, Any]] = []
   for call in message.tool_calls or []:
-    fn = {
-        "name": getattr(getattr(call, "function", None), "name", None),
-        "arguments": getattr(getattr(call, "function", None), "arguments", None),
-    }
+    if isinstance(call, dict):
+      function = call.get("function") or {}
+      fn = {"name": function.get("name"), "arguments": function.get("arguments")}
+      call_id = call.get("id")
+    else:
+      fn = {
+          "name": getattr(getattr(call, "function", None), "name", None),
+          "arguments": getattr(getattr(call, "function", None), "arguments", None),
+      }
+      call_id = getattr(call, "id", None)
     if not fn["name"]:
-      invalid.append({"id": call.id or f"invalid-{len(invalid)}", "reason": "missing name"})
+      invalid.append({
+          "id": call_id or f"invalid-{len(invalid)}",
+          "reason": "missing name",
+      })
       continue
-    valid.append({
-        "id": call.id,
-        "function": {
-            "name": fn["name"],
-            "arguments": fn["arguments"] or "{}",
-        },
-    })
+    dumped = (
+        call.model_dump(exclude_none=True)
+        if hasattr(call, "model_dump")
+        else {"id": call_id, "type": "function", "function": fn}
+    )
+    dumped["id"] = call_id
+    dumped["type"] = dumped.get("type") or "function"
+    dumped["function"] = {
+        **(dumped.get("function") or {}),
+        "name": fn["name"],
+        "arguments": fn["arguments"] or "{}",
+    }
+    valid.append(dumped)
   return valid, invalid
 
 
@@ -161,7 +398,10 @@ async def agent(
   urgent_sent = False
   critical_sent = False
   tool_fail_streak = 0
-  tool_list = tools if tools else None
+  # Keep the tool list, reasoning effort, and system prompt constant for this role.
+  tool_list = list(tools) if tools else None
+  tool_choice = "auto" if tool_list else "none"
+  reasoning_effort = config.reasoning_effort_value()
   turn = 0
   left0 = session.time_left()
   clock = f" | ~{int(left0 // 60)}min left" if left0 is not None else ""
@@ -169,6 +409,19 @@ async def agent(
   while True:
     turn += 1
     left = session.time_left()
+    if past_stop(session):
+      await session.log(
+          f"{role}: STOP_BEFORE_SEC={config.STOP_BEFORE_SEC} reached;"
+          " returning current answer"
+      )
+      return head or session.final_message or ""
+    budget = budget_for(session)
+    if budget.exhausted():
+      await session.log(
+          f"{role}: token cap {config.TOKEN_CAP_TOTAL} reached"
+          f" ({budget.total} counted); returning current answer"
+      )
+      return head or session.final_message or ""
     if (
         left is not None
         and left < config.TIME_CRITICAL_SEC
@@ -190,46 +443,73 @@ async def agent(
     if wrap_up and messages[-1:] != [config.WRAP_UP]:
       messages.append(dict(config.WRAP_UP))
     timeout = _call_timeout(left, until, wrap_up)
+    create_kwargs: dict[str, Any] = {
+        "model": config.MODEL,
+        "messages": marked(messages),
+        "tools": tool_list,
+        "tool_choice": tool_choice,
+        "max_completion_tokens": config.MAX_OUTPUT_TOKENS,
+    }
+    if reasoning_effort:
+      create_kwargs["reasoning_effort"] = reasoning_effort
+    history_len = len(messages)
     try:
-      reply = await asyncio.wait_for(
-          client.chat.completions.create(
-              model=config.MODEL,
-              messages=marked(messages),
-              tools=tool_list,
-              tool_choice="none" if wrap_up or not tool_list else "auto",
-              reasoning_effort=config.EFFORT,
-              max_completion_tokens=config.MAX_OUTPUT_TOKENS,
-          ),
-          timeout,
-      )
+      reply = await complete(session, create_kwargs, timeout)
     except asyncio.TimeoutError:
-      if wrap_up:
+      del messages[history_len:]
+      if wrap_up or past_stop(session):
         await session.log(f"{role}: timeout on wrap-up (turn {turn})")
-        return head
+        return head or session.final_message or ""
       wait = next(waits, None)
       if wait is not None and left is not None and left > until + 30:
         await session.log(f"{role}: model timeout ({timeout:.0f}s), retry")
-        await asyncio.sleep(min(wait, max(1.0, left - until)))
+        await asyncio.sleep(jittered_wait(min(wait, max(1.0, left - until))))
         continue
       if left is not None and left < until + 60:
         messages.append(dict(config.WRAP_UP))
         continue
       await session.log(f"{role}: model timeout, retry")
       continue
-    except (openai.APIError, openai.APIConnectionError, openai.APITimeoutError) as exc:
+    except (
+        openai.APIError,
+        openai.APIConnectionError,
+        openai.APITimeoutError,
+        StreamCut,
+        StreamSilence,
+    ) as exc:
+      del messages[history_len:]
+      if is_bad_request(exc):
+        await session.log(
+            f"{role}: HTTP 400 BadRequest (not retrying): {error_payload(exc)}"
+        )
+        if config.CONTEXT_FULL.search(str(exc)) and await shorten(session, messages):
+          continue
+        raise
       if await recover(session, messages, exc, waits, until):
         continue
-      await session.log(f"{role}: model failed: {str(exc)[:200]}")
+      await session.log(f"{role}: model failed: {error_payload(exc)[:400]}")
       raise
     waits = iter(config.RETRY_WAITS)
     if reply.usage:
-      details = getattr(reply.usage, "prompt_tokens_details", None)
+      input_tokens, output_tokens, cache_read, cache_write = usage_parts(reply.usage)
+      budget = budget_for(session)
+      budget.add(input_tokens, output_tokens, cache_read, cache_write)
       await session.usage(
           config.MODEL,
-          reply.usage.prompt_tokens,
-          reply.usage.completion_tokens,
-          getattr(details, "cached_tokens", 0) or 0,
+          input_tokens,
+          output_tokens,
+          cache_read,
       )
+      prompt_tokens = int(getattr(reply.usage, "prompt_tokens", 0) or 0)
+      if budget.should_compact(prompt_tokens):
+        cut, dropped = compact_messages(
+            messages, aggressive=budget.total >= config.TOKEN_COMPACT_AT
+        )
+        if cut or dropped:
+          await session.log(
+              f"{role}: compacted {cut} tool result(s), {dropped} image(s)"
+              f" | task_tokens={budget.total}"
+          )
     message = reply.choices[0].message
     cut = reply.choices[0].finish_reason == "length"
     text = head + (message.content or "")
@@ -288,14 +568,10 @@ async def agent(
       continue
 
     nudges, head = 0, ""
-    turn_msg["tool_calls"] = [
-        {
-            "id": c["id"],
-            "type": "function",
-            "function": c["function"],
-        }
-        for c in valid_calls
-    ]
+    # Keep Gemini extra_content / thought_signature from the endpoint dump.
+    # Rebuilding tool_calls drops those fields and the next turn gets HTTP 400.
+    if not turn_msg.get("tool_calls"):
+      turn_msg["tool_calls"] = valid_calls
     messages.append(turn_msg)
     for call in valid_calls:
       fn = call["function"]
@@ -317,6 +593,28 @@ async def agent(
           "tool_call_id": call["id"],
           "content": content + time_footer(session, until),
       })
+    images = executor.pop_pending_images()
+    if images:
+      blocks: list[dict[str, Any]] = [{
+          "type": "text",
+          "text": (
+              "Attached image(s) from read_image (inspect callouts, legends,"
+              " dimensions, units, and visual layout carefully):"
+          ),
+      }]
+      for img in images:
+        blocks.append({
+            "type": "text",
+            "text": f"Image: {img['path']} ({img['mime']}, {img['size_kb']} KB)",
+        })
+        blocks.append({
+            "type": "image_url",
+            "image_url": {"url": img["data_url"], "detail": img["detail"]},
+        })
+      messages.append({"role": "user", "content": blocks})
+      pruned = _prune_old_images(messages, keep=config.MAX_CONTEXT_IMAGES)
+      if pruned:
+        await session.log(f"{role}: pruned {pruned} older image(s) from context")
     if tool_fail_streak >= 2:
       messages.append({
           "role": "user",
@@ -327,5 +625,5 @@ async def agent(
       })
       tool_fail_streak = 0
     remaining = session.time_left()
-    if remaining is not None and remaining < config.RESERVE_FOR_DONE_SEC:
+    if remaining is not None and remaining < config.STOP_BEFORE_SEC + 30:
       await session.log(f"{role}: task clock low ({int(remaining)}s)")
