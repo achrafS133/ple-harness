@@ -1,0 +1,172 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+"""Offline tests for deliverable parsing and the completion gate."""
+
+from __future__ import annotations
+
+import json
+import os
+import zipfile
+from pathlib import Path
+
+from harness.deliverables import (
+    CONTAINER_CHECK_SCRIPT,
+    evaluate_manifest,
+    parse_deliverables,
+    repair_prompt,
+)
+
+
+INSTRUCTION = """
+Read the provided drawings in docs/site_plan.pdf.
+Write the IFC model to output/model.ifc.
+Submit output/submission.zip containing the spreadsheet output/results.xlsx
+and the memo output/review.docx. Also export output/summary.csv and
+output/report.pdf. Place the solver script at output/solve_route.py.
+"""
+
+
+def _write(path: Path, data: bytes | str) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  if isinstance(data, str):
+    path.write_text(data, encoding="utf-8")
+  else:
+    path.write_bytes(data)
+
+
+def _valid_ifc() -> str:
+  return (
+      "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\n"
+      "DATA;\n#1=IFCPROJECT('guid',$,'site',$,$,$,$,$,$);\nENDSEC;\n"
+      "END-ISO-10303-21;\n"
+  )
+
+
+def _valid_zip(path: Path) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  with zipfile.ZipFile(path, "w") as archive:
+    archive.writestr("results.csv", "item,qty\nbeam,2\n")
+
+
+def _valid_docx(path: Path) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  with zipfile.ZipFile(path, "w") as archive:
+    archive.writestr("word/document.xml", "<w:document>memo</w:document>")
+    archive.writestr("[Content_Types].xml", "<Types></Types>")
+
+
+def _valid_xlsx(path: Path) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  with zipfile.ZipFile(path, "w") as archive:
+    archive.writestr(
+        "xl/workbook.xml",
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+    )
+    archive.writestr(
+        "xl/worksheets/sheet1.xml",
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData><row r=\"1\"><c r=\"A1\"><v>12</v></c></row></sheetData>"
+        "</worksheet>",
+    )
+
+
+def test_parse_extracts_required_output_paths_without_task_names():
+  items = parse_deliverables(INSTRUCTION, "/app/files/task")
+  paths = {item["path"] for item in items}
+  assert "/app/files/task/output/model.ifc" in paths
+  assert "/app/files/task/output/submission.zip" in paths
+  assert "/app/files/task/output/results.xlsx" in paths
+  assert "/app/files/task/output/review.docx" in paths
+  assert "/app/files/task/output/summary.csv" in paths
+  assert "/app/files/task/output/report.pdf" in paths
+  assert "/app/files/task/output/solve_route.py" in paths
+  assert "/app/files/task/docs/site_plan.pdf" not in paths
+
+
+def test_missing_and_empty_deliverables_fail(tmp_path: Path):
+  empty = tmp_path / "output" / "model.ifc"
+  _write(empty, "")
+  manifest = {
+      "deliverables": [
+          {"path": str(tmp_path / "output" / "submission.zip")},
+          {"path": str(empty)},
+      ]
+  }
+  report = evaluate_manifest(manifest)
+  assert report["ok"] is False
+  problems = {item["path"]: item["problem"] for item in report["failures"]}
+  assert "missing" in problems[str(tmp_path / "output" / "submission.zip")]
+  assert "empty" in problems[str(empty)]
+  prompt = repair_prompt(report)
+  assert "submission.zip" in prompt
+  assert "fix=" in prompt
+
+
+def test_corrupt_zip_fails(tmp_path: Path):
+  bad = tmp_path / "output" / "submission.zip"
+  _write(bad, b"this is not a zip")
+  report = evaluate_manifest({"deliverables": [{"path": str(bad)}]})
+  assert report["ok"] is False
+  assert any("zip" in item["problem"] for item in report["failures"])
+
+
+def test_valid_deliverable_set_passes(tmp_path: Path):
+  root = tmp_path / "work"
+  _write(root / "output" / "model.ifc", _valid_ifc())
+  _valid_zip(root / "output" / "submission.zip")
+  _valid_xlsx(root / "output" / "results.xlsx")
+  _valid_docx(root / "output" / "review.docx")
+  _write(root / "output" / "summary.csv", "item,qty\nbeam,2\n")
+  _write(root / "output" / "report.pdf", b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n")
+  _write(root / "output" / "solve_route.py", "def main():\n    return 1\n")
+  manifest = {
+      "deliverables": [
+          {"path": str(root / "output" / "model.ifc")},
+          {"path": str(root / "output" / "submission.zip")},
+          {"path": str(root / "output" / "results.xlsx")},
+          {"path": str(root / "output" / "review.docx")},
+          {"path": str(root / "output" / "summary.csv")},
+          {"path": str(root / "output" / "report.pdf")},
+          {"path": str(root / "output" / "solve_route.py")},
+      ]
+  }
+  report = evaluate_manifest(manifest)
+  assert report["ok"] is True, report
+  assert report["failures"] == []
+
+
+def test_xlsx_error_cells_fail(tmp_path: Path):
+  path = tmp_path / "bad.xlsx"
+  with zipfile.ZipFile(path, "w") as archive:
+    archive.writestr(
+        "xl/worksheets/sheet1.xml",
+        '<worksheet><sheetData><row><c r="A1" t="e"><v>#REF!</v></c></row>'
+        "</sheetData></worksheet>",
+    )
+  report = evaluate_manifest({"deliverables": [{"path": str(path)}]})
+  assert report["ok"] is False
+  assert any("error cells" in item["problem"] for item in report["failures"])
+
+
+def test_container_script_matches_local_gate(tmp_path: Path):
+  bad = tmp_path / "submission.zip"
+  _write(bad, b"nope")
+  manifest_path = tmp_path / "deliverables.json"
+  script_path = tmp_path / "check_deliverables.py"
+  manifest_path.write_text(
+      json.dumps({"deliverables": [{"path": str(bad)}]}), encoding="utf-8"
+  )
+  script_path.write_text(CONTAINER_CHECK_SCRIPT, encoding="utf-8")
+  import subprocess
+  import sys
+
+  proc = subprocess.run(
+      [sys.executable, str(script_path), str(manifest_path)],
+      check=False,
+      capture_output=True,
+      text=True,
+  )
+  assert proc.returncode == 0, proc.stderr
+  report = json.loads(proc.stdout)
+  assert report["ok"] is False

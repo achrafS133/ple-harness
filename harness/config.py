@@ -14,11 +14,19 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
 
 WRAP_UP_SEC = 240
 RESERVE_FOR_DONE_SEC = 90
+# Hard cutoff before agent_timeout_sec: stop new model/tool work and return done.
+STOP_BEFORE_SEC = 90
+MAX_COMPLETION_REPAIR_ROUNDS = 2
+MAX_AUDIT_REPAIR_ROUNDS = 2
+AUDIT_CALC_DIR = "/tmp/audit_calcs"
 TIME_URGENT_SEC = 600
 # Stronger nudge: stop exploration, ship deliverables.
 TIME_CRITICAL_SEC = 900
 RESULT_CHARS = 20_000
 TOOL_RESULT_CHARS = 30_000
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_PENDING_IMAGES = 4
+MAX_CONTEXT_IMAGES = 6
 RETRY_WAITS = (5, 15, 30, 60, 120)
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
@@ -40,7 +48,7 @@ CONSTRAINT_RECHECK = True
 
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
-BASE_TOOL_COUNT = 4
+BASE_TOOL_COUNT = 5
 
 WRAP_UP = {
     "role": "user",

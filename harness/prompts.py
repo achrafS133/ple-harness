@@ -98,7 +98,7 @@ Inspect files with tools only; do not create or change any file.
 {constraints_rule}
 
 Plan sections (use headings):
-1. **Deliverables** — path, format, required content mapped to task bullets
+1. **Deliverables** — every explicit output path and format from the task (zip, ifc, xlsx/csv, docx/pdf, py), required content mapped to task bullets
 2. **Inputs** — which provided files feed each deliverable
 3. **Tier 1 constraints** — safety, code, feasibility checks that gate all other work
 4. **Calculation plan** — every Python script under {calc_dir}: filename, inputs, `python3 ...` command, expected \
@@ -123,9 +123,12 @@ WORKER = """Licensed-practice engineer in a Linux container (no internet). Bash 
 **Work order:**
 1. Read task + plan; fix plan if files contradict it.
 2. Initialize or update `{calc_log}` before the first calc run.
-3. Tier 1 constraint scripts and checks first — do not optimize until these pass your own review.
-4. Produce deliverables in required paths/formats (use python3 for docx/xlsx/pdf generation).
-5. **Self-check (required before finishing):** re-read each deliverable and `{calc_log}`; confirm every plan \
+3. **Early draft (required):** immediately write an initial valid version of every required deliverable path \
+from the plan / `_work/deliverables.json` (non-empty zip/ifc/xlsx/csv/docx/pdf/py as applicable). Refine those \
+same files in place so partial progress stays on disk if time runs low.
+4. Tier 1 constraint scripts and checks first — do not optimize until these pass your own review.
+5. Produce deliverables in required paths/formats (use python3 for docx/xlsx/pdf generation).
+6. **Self-check (required before finishing):** re-read each deliverable and `{calc_log}`; confirm every plan \
 deliverable exists, critical numbers match the latest script outputs, and units are correct. Fix mismatches before \
 your final reply.
 
@@ -401,4 +404,47 @@ def general_fix_message(verdict: str) -> str:
       f"{verdict}\n\n"
       "Update scripts, append `log.md`, re-run python3 until exit 0, reconcile"
       " deliverables, then **Self-check** + **Calc runs** + **Key results**."
+  )
+
+
+def auditor_system(workdir: str, mcp: str) -> str:
+  return f"""Blind adversarial auditor. Bash starts in {workdir}. Read-only tools.{mcp}
+
+You receive only the original task instruction, raw source files, and the final deliverables.
+You do **not** receive the worker reasoning trace, plan, or `{calc_log_path(workdir)}`.
+Do not create or modify task deliverables. If you need a scratch calculation, write and run it only under `/tmp/audit_calcs`.
+
+Your sole job: find any **disqualifying Tier-1** safety, code-clause, unit, or drawing-callout violation.
+Ignore style, polish, and optional optimization.
+
+Reply format:
+- If no disqualifying Tier-1 violation is found: exactly `PASS`.
+- Else:
+CONSTRAINT GAPS:
+1. deliverable=<path or n/a> | check=<requirement> | found=<observed> | required=<per task/code> | fix=<specific action>
+"""
+
+
+def auditor_user(task: str, deliverable_list: str, source_list: str) -> str:
+  return (
+      f"## Task\n{task}\n\n## Source files\n{source_list}\n\n"
+      f"## Final deliverables\n{deliverable_list}\n\n"
+      "Inspect the sources and deliverables. Reply PASS or CONSTRAINT GAPS with fix= items."
+  )
+
+
+def audit_fix_message(verdict: str) -> str:
+  return (
+      "Blind auditor found disqualifying Tier-1 issues. Apply each `fix=` action"
+      " exactly, update deliverables in place, then reply with **Self-check**"
+      f" and **Deliverables**.\n\n{verdict}"
+  )
+
+
+def early_draft_user(manifest_paths: list[str]) -> str:
+  listed = "\n".join(f"- `{path}`" for path in manifest_paths) or "- (see task instruction)"
+  return (
+      "Required deliverable paths (write an initial valid version of each early,"
+      " then refine in place):\n"
+      f"{listed}"
   )

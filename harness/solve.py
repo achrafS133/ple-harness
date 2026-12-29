@@ -1,15 +1,19 @@
 # Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Planner → worker → verifier (fix loops) → summarizer pipeline."""
+"""Planner → worker → gate → auditor → verifier → summarizer pipeline."""
 
 from __future__ import annotations
+
+import json
+import posixpath
 
 import taskbridge
 
 from harness import config
+from harness import deliverables
 from harness import prompts
-from harness.agent import agent, conversation_system
+from harness.agent import agent, conversation_system, past_stop
 from harness.mcp import MCPBridge
 from harness.tools import ToolExecutor, read_only_tools, worker_tools
 
@@ -46,11 +50,78 @@ def _review_body(
   return f"{body}\n\n{extra}" if extra else body
 
 
+def _done_text(session: taskbridge.Session, *candidates: str) -> str:
+  for text in candidates:
+    if text:
+      return text
+  return session.final_message or "(stopped: time is up)"
+
+
+async def _list_files(session: taskbridge.Session, root: str, exclude_work: bool) -> str:
+  skip = r" -path '*/_work/*' -prune -o" if exclude_work else ""
+  result = await session.exec(
+      f"find {root}{skip} -type f -print 2>/dev/null | sort | head -n 200 || true"
+  )
+  lines = [ln for ln in result["output"].splitlines() if ln.strip()]
+  return "\n".join(lines) if lines else f"(no files listed under {root})"
+
+
+async def _write_manifest(
+    session: taskbridge.Session,
+    items: list[dict],
+) -> str:
+  path = deliverables.deliverables_manifest_path(session.workdir)
+  payload = deliverables.manifest_payload(session.workdir, items)
+  await session.exec(f"mkdir -p {posixpath.dirname(path)}")
+  await session.write_file(path, json.dumps(payload, indent=2) + "\n")
+  return path
+
+
+async def _run_gate(session: taskbridge.Session) -> dict:
+  manifest_path = deliverables.deliverables_manifest_path(session.workdir)
+  script_path = posixpath.join(session.workdir, "_work", "check_deliverables.py")
+  try:
+    await session.write_file(script_path, deliverables.CONTAINER_CHECK_SCRIPT)
+    result = await session.exec(f"python3 {script_path} {manifest_path}")
+  except taskbridge.TaskError as exc:
+    return {
+        "ok": False,
+        "checked": [],
+        "failures": [{
+            "path": manifest_path,
+            "problem": f"gate script failed ({exc})",
+            "fix": "rewrite required deliverables and retry the completion gate",
+        }],
+    }
+  output = (result.get("output") or "").strip()
+  try:
+    report = json.loads(output.splitlines()[-1] if output else "{}")
+  except ValueError:
+    report = {
+        "ok": False,
+        "checked": [],
+        "failures": [{
+            "path": manifest_path,
+            "problem": f"gate output was not JSON: {output[:300]}",
+            "fix": "repair deliverables so the checker can read them",
+        }],
+    }
+  if result.get("exit_code") not in (0, None) and report.get("ok"):
+    report["ok"] = False
+  return report
+
+
 async def solve(session: taskbridge.Session) -> str:
   mcp = MCPBridge(session)
   mcp_blurb = await mcp.connect()
   executor = ToolExecutor(session, mcp if mcp.mcp else None)
-  read_executor = ToolExecutor(session, None)
+  read_executor = ToolExecutor(session, None, read_only_only=True)
+  audit_executor = ToolExecutor(
+      session,
+      mcp if mcp.read_only_mcp else None,
+      read_only_only=True,
+      audit_only=True,
+  )
 
   calc_path = prompts.calc_dir(session.workdir)
   try:
@@ -74,10 +145,20 @@ async def solve(session: taskbridge.Session) -> str:
 
   def time_for(wrap_up: float) -> bool:
     left = session.time_left()
-    return left is None or left - wrap_up >= config.MIN_STEP_SEC
+    if left is None:
+      return True
+    return left - wrap_up >= config.MIN_STEP_SEC and not past_stop(session)
+
+  def stop_now() -> bool:
+    return past_stop(session)
 
   task = session.instruction
   plan = ""
+  manifest_items = deliverables.parse_deliverables(task, session.workdir)
+  try:
+    await _write_manifest(session, manifest_items)
+  except taskbridge.TaskError as exc:
+    await session.log(f"deliverable manifest setup skipped: {exc}")
 
   async def review_context(summary_text: str) -> tuple[str, str, str]:
     calc_list = await _calc_manifest(session, read_executor)
@@ -138,6 +219,46 @@ async def solve(session: taskbridge.Session) -> str:
     await session.log(f"numerical pass: {numerical[:800]}")
     return prompts.merge_verdicts(primary, numerical)
 
+  async def run_completion_gate(work_messages: list, summary_text: str) -> tuple[str, dict]:
+    report = await _run_gate(session)
+    rounds = 0
+    while (
+        not report.get("ok")
+        and rounds < config.MAX_COMPLETION_REPAIR_ROUNDS
+        and not stop_now()
+        and time_for(config.WRAP_UP_SEC)
+    ):
+      rounds += 1
+      await session.log(
+          f"--- stage: completion-repair {rounds} --- "
+          f"{len(report.get('failures') or [])} failure(s)"
+      )
+      work_messages.append({
+          "role": "user",
+          "content": deliverables.repair_prompt(report),
+      })
+      summary_text = (
+          await agent(
+              session,
+              work_messages,
+              worker_tools(mcp if mcp.mcp else None),
+              config.WRAP_UP_SEC,
+              executor,
+              final=True,
+              role="worker-complete",
+          )
+          or summary_text
+      )
+      report = await _run_gate(session)
+    await session.log(
+        "completion gate: "
+        + ("PASS" if report.get("ok") else json.dumps(report.get("failures") or [])[:800])
+    )
+    return summary_text, report
+
+  if stop_now():
+    return _done_text(session)
+
   await session.log("--- stage: planner ---")
   plan = await agent(
       session,
@@ -151,12 +272,29 @@ async def solve(session: taskbridge.Session) -> str:
       role="planner",
   )
   await session.log(f"plan preview: {plan[:800]}")
+  manifest_items = deliverables.merge_deliverables(
+      manifest_items,
+      deliverables.parse_deliverables(plan, session.workdir),
+  )
+  try:
+    await _write_manifest(session, manifest_items)
+    await session.log(
+        f"deliverable manifest: {len(manifest_items)} path(s) in"
+        f" {deliverables.deliverables_manifest_path(session.workdir)}"
+    )
+  except taskbridge.TaskError as exc:
+    await session.log(f"deliverable manifest update skipped: {exc}")
+
+  if stop_now():
+    return _done_text(session, plan)
 
   await session.log("--- stage: worker ---")
+  draft_paths = [str(item.get("path")) for item in manifest_items]
   work = conversation_system(
       prompts.worker_system(session.workdir, mcp_blurb, task),
       (
           f"{task}\n\n## Plan\n{plan}\n\n"
+          f"{prompts.early_draft_user(draft_paths)}\n\n"
           f"Calc log path: `{prompts.calc_log_path(session.workdir)}` (already"
           " created; append after each script run)."
       ),
@@ -171,7 +309,7 @@ async def solve(session: taskbridge.Session) -> str:
       role="worker",
   )
 
-  if time_for(until(config.CHECK_SHARE / 2)):
+  if time_for(until(config.CHECK_SHARE / 2)) and not stop_now():
     await session.log("--- stage: worker self-check ---")
     work.append({"role": "user", "content": prompts.self_check_user(session.workdir)})
     summary = (
@@ -187,17 +325,107 @@ async def solve(session: taskbridge.Session) -> str:
         or summary
     )
 
-  await session.log("--- stage: verifier ---")
-  last_verdict = await verify_with_numerical(
-      summary, "verifier", until(config.CHECK_SHARE / 2)
-  )
-  await session.log(f"verdict: {last_verdict[:1200]}")
+  if not stop_now():
+    await session.log("--- stage: deliverable gate (pre-audit) ---")
+    summary, gate_report = await run_completion_gate(work, summary)
+  else:
+    gate_report = {"ok": False, "failures": []}
+
+  last_verdict = ""
+  if not stop_now() and time_for(config.WRAP_UP_SEC):
+    await session.log("--- stage: blind auditor ---")
+    source_list = await _list_files(session, session.workdir, exclude_work=True)
+    deliverable_list = "\n".join(
+        f"- {item.get('path')}" for item in manifest_items
+    ) or "(none parsed; inspect files named in the task)"
+    # Fresh context: no worker trace, plan, or log.md.
+    audit_messages = conversation_system(
+        prompts.auditor_system(
+            session.workdir,
+            (
+                "\n\nRead-only task MCP inspection tools are available."
+                if mcp.read_only_mcp
+                else ""
+            ),
+        ),
+        prompts.auditor_user(task, deliverable_list, source_list),
+    )
+    last_verdict = await agent(
+        session,
+        audit_messages,
+        read_only_tools(
+            mcp if mcp.read_only_mcp else None,
+            allow_mcp=bool(mcp.read_only_mcp),
+            read_only_only=True,
+        ),
+        until(config.CHECK_SHARE / 2),
+        audit_executor,
+        role="auditor",
+    )
+    await session.log(f"auditor verdict: {last_verdict[:1200]}")
+    audit_rounds = 0
+    while (
+        prompts.has_tier1_gaps(last_verdict)
+        and audit_rounds < config.MAX_AUDIT_REPAIR_ROUNDS
+        and time_for(config.WRAP_UP_SEC)
+        and not stop_now()
+    ):
+      audit_rounds += 1
+      await session.log(f"--- stage: worker audit-fix {audit_rounds} ---")
+      work.append({
+          "role": "user",
+          "content": prompts.audit_fix_message(last_verdict),
+      })
+      summary = (
+          await agent(
+              session,
+              work,
+              worker_tools(mcp if mcp.mcp else None),
+              config.WRAP_UP_SEC,
+              executor,
+              final=True,
+              role="worker-audit",
+          )
+          or summary
+      )
+      if stop_now() or not time_for(config.WRAP_UP_SEC):
+        break
+      audit_messages = conversation_system(
+          prompts.auditor_system(session.workdir, ""),
+          prompts.auditor_user(task, deliverable_list, source_list),
+      )
+      last_verdict = await agent(
+          session,
+          audit_messages,
+          read_only_tools(None),
+          config.WRAP_UP_SEC,
+          audit_executor,
+          role="auditor-recheck",
+      )
+      await session.log(f"auditor recheck: {last_verdict[:800]}")
+
+  if not stop_now() and time_for(config.WRAP_UP_SEC):
+    await session.log("--- stage: deliverable gate (pre-verifier) ---")
+    gate_report = await _run_gate(session)
+    if not gate_report.get("ok"):
+      summary, gate_report = await run_completion_gate(work, summary)
+    await session.log("--- stage: verifier ---")
+    verifier_verdict = await verify_with_numerical(
+        summary, "verifier", until(config.CHECK_SHARE / 2)
+    )
+    await session.log(f"verdict: {verifier_verdict[:1200]}")
+    last_verdict = (
+        prompts.merge_verdicts(last_verdict, verifier_verdict)
+        if last_verdict
+        else verifier_verdict
+    )
 
   constraint_rounds = 0
   while (
       prompts.has_tier1_gaps(last_verdict)
       and constraint_rounds < config.MAX_CONSTRAINT_FIX_ROUNDS
       and time_for(config.WRAP_UP_SEC)
+      and not stop_now()
   ):
     constraint_rounds += 1
     await session.log(f"--- stage: worker constraint-fix {constraint_rounds} ---")
@@ -217,7 +445,7 @@ async def solve(session: taskbridge.Session) -> str:
         )
         or summary
     )
-    if not time_for(until(config.CHECK_SHARE / 2)):
+    if not time_for(until(config.CHECK_SHARE / 2)) or stop_now():
       break
     last_verdict = await verify_with_numerical(
         summary,
@@ -233,6 +461,7 @@ async def solve(session: taskbridge.Session) -> str:
       and not prompts.has_tier1_gaps(last_verdict)
       and fixes < config.MAX_FIX_ROUNDS
       and time_for(config.WRAP_UP_SEC)
+      and not stop_now()
   ):
     fixes += 1
     await session.log(f"--- stage: worker fix {fixes} ---")
@@ -252,7 +481,7 @@ async def solve(session: taskbridge.Session) -> str:
         )
         or summary
     )
-    if not time_for(until(config.CHECK_SHARE / 2)):
+    if not time_for(until(config.CHECK_SHARE / 2)) or stop_now():
       break
     last_verdict = await verify_with_numerical(
         summary, "verifier", until(config.WRAP_UP_SEC)
@@ -263,6 +492,7 @@ async def solve(session: taskbridge.Session) -> str:
       config.CONSTRAINT_RECHECK
       and prompts.has_tier1_gaps(last_verdict)
       and time_for(config.WRAP_UP_SEC)
+      and not stop_now()
   ):
     last_verdict = await verify_with_numerical(
         summary,
@@ -272,7 +502,11 @@ async def solve(session: taskbridge.Session) -> str:
     )
     await session.log(f"final tier1 recheck: {last_verdict[:800]}")
 
-  if time_for(config.WRAP_UP_SEC):
+  if not stop_now():
+    await session.log("--- stage: deliverable gate (pre-done) ---")
+    summary, gate_report = await run_completion_gate(work, summary)
+
+  if time_for(config.WRAP_UP_SEC) and not stop_now():
     await session.log("--- stage: summarizer ---")
     _, calc_list, calc_log = await review_context(summary)
     summarizer_input = _review_body(task, plan, summary, calc_list, calc_log)
@@ -280,6 +514,11 @@ async def solve(session: taskbridge.Session) -> str:
       summarizer_input += (
           "\n\n## Reviewer verdict (report in Constraints status)\n"
           f"{last_verdict}"
+      )
+    if not gate_report.get("ok"):
+      summarizer_input += (
+          "\n\n## Deliverable gate\n"
+          + json.dumps(gate_report.get("failures") or [], indent=2)
       )
     final = await agent(
         session,
@@ -294,6 +533,6 @@ async def solve(session: taskbridge.Session) -> str:
         role="summarizer",
     )
     await session.log("--- pipeline complete ---")
-    return final or summary or session.final_message
+    return _done_text(session, final, summary)
   await session.log("--- pipeline complete (no summarizer; low time) ---")
-  return summary or session.final_message
+  return _done_text(session, summary)

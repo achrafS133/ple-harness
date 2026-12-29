@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import posixpath
 import re
@@ -12,11 +13,29 @@ from typing import Any
 
 import taskbridge
 
-from harness.config import RESULT_CHARS, TOOL_RESULT_CHARS
+from harness.config import (
+    AUDIT_CALC_DIR,
+    MAX_IMAGE_BYTES,
+    MAX_PENDING_IMAGES,
+    RESULT_CHARS,
+    TOOL_RESULT_CHARS,
+)
 from harness.mcp import MCPBridge
 from harness.prompts import calc_dir
 
 _CALC_CMD = re.compile(r"python3?\s+.*\.py|\.py['\"]?\s*$", re.I)
+_IMAGE_EXTS = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_AUDIT_WRITE_RE = re.compile(
+    r"(^|[;&|]\s*|\s)(rm|mv|cp|chmod|chown|truncate|tee|dd|install|mkdir|touch|"
+    r"python3?\s+-c)\b|[>]{1,2}",
+    re.I,
+)
 
 
 def tool(name: str, description: str, **params: str) -> dict[str, Any]:
@@ -34,6 +53,29 @@ def tool(name: str, description: str, **params: str) -> dict[str, Any]:
   }
 
 
+READ_IMAGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_image",
+        "description": (
+            "View an image file (PNG, JPEG, WebP, GIF) visually using model"
+            " vision. Use for drawings, rendered PDF pages, and verification"
+            " plots."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "detail": {
+                    "type": "string",
+                    "enum": ["auto", "low", "high"],
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
+
 READ_ONLY_TOOLS = [
     tool(
         "bash",
@@ -43,7 +85,46 @@ READ_ONLY_TOOLS = [
         command="string",
     ),
     tool("read_file", "Read a text file.", path="string"),
+    READ_IMAGE_TOOL,
 ]
+
+
+def detect_image_mime(data: bytes, path: str) -> str | None:
+  if data.startswith(b"\x89PNG\r\n\x1a\n"):
+    return "image/png"
+  if data.startswith(b"\xff\xd8\xff"):
+    return "image/jpeg"
+  if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+    return "image/webp"
+  if data.startswith((b"GIF87a", b"GIF89a")):
+    return "image/gif"
+  ext = posixpath.splitext(path.lower())[1]
+  return _IMAGE_EXTS.get(ext)
+
+
+def audit_bash_error(command: str) -> str:
+  """Reject auditor bash that writes outside /tmp/audit_calcs."""
+  text = command.strip()
+  if not text:
+    return "error: bash requires non-empty command"
+  if ".." in text:
+    return "error: auditor bash may not use parent-directory paths"
+  writes = bool(_AUDIT_WRITE_RE.search(text))
+  if writes and AUDIT_CALC_DIR not in text:
+    return (
+        f"error: auditor bash may write only under {AUDIT_CALC_DIR};"
+        " use read_file/read_image for task files"
+    )
+  for match in re.finditer(r"(?:^|[\s\"'])(/[^ \t\"';&|]+)", text):
+    path = match.group(1)
+    if path.startswith(AUDIT_CALC_DIR) or path.startswith("/tmp/audit_calcs"):
+      continue
+    if writes:
+      return (
+          f"error: auditor bash may not write or modify {path};"
+          f" scratch work belongs in {AUDIT_CALC_DIR}"
+      )
+  return ""
 
 WORKER_BASE_TOOLS = READ_ONLY_TOOLS + [
     tool(
@@ -116,10 +197,21 @@ class ToolExecutor:
       self,
       session: taskbridge.Session,
       mcp: MCPBridge | None = None,
+      read_only_only: bool = False,
+      audit_only: bool = False,
   ):
     self.session = session
     self.mcp = mcp
+    self.read_only_only = read_only_only or audit_only
+    self.audit_only = audit_only
     self.calc_runs = 0
+    self.image_reads = 0
+    self._pending_images: list[dict[str, Any]] = []
+
+  def pop_pending_images(self) -> list[dict[str, Any]]:
+    images = self._pending_images
+    self._pending_images = []
+    return images
 
   def _path(self, path: str) -> str:
     if path.startswith("/"):
@@ -162,11 +254,21 @@ class ToolExecutor:
         if not self.mcp:
           return "error: this task has no MCP tools"
         tool_name = str(args.get("tool", ""))
+        if self.read_only_only and tool_name not in self.mcp.read_only_mcp:
+          return (
+              f"error: MCP tool {tool_name!r} is not marked read-only and"
+              " cannot be called in this read-only stage"
+          )
         arguments = args.get("arguments") or {}
         if isinstance(arguments, str):
           arguments = json.loads(arguments)
         return clip_mcp(await self.mcp.call_named(tool_name, arguments))
       if self.mcp and name in self.mcp.mcp:
+        if self.read_only_only and name not in self.mcp.read_only_mcp:
+          return (
+              f"error: MCP tool {name!r} is not marked read-only and cannot be"
+              " called in this read-only stage"
+          )
         server, t = self.mcp.mcp[name]
         return clip_mcp(await server.call(t["name"], args))
       if name == "bash":
@@ -174,6 +276,11 @@ class ToolExecutor:
         if not command or not str(command).strip():
           return "error: bash requires non-empty command"
         command = str(command)
+        if self.audit_only:
+          blocked = audit_bash_error(command)
+          if blocked:
+            return blocked
+          command = f"mkdir -p {AUDIT_CALC_DIR} && {command}"
         result = await self.session.exec(command)
         cdir = calc_dir(self.session.workdir)
         prefix = ""
@@ -188,12 +295,60 @@ class ToolExecutor:
         path = args.get("path")
         if not path:
           return "error: read_file requires path"
-        raw = (await self.session.read_file(str(path))).decode(
+        path_str = str(path)
+        ext = posixpath.splitext(path_str.lower())[1]
+        if ext in _IMAGE_EXTS:
+          return (
+              f"error: {path_str} is an image ({ext}); use read_image to view"
+              " it visually"
+          )
+        raw = (await self.session.read_file(path_str)).decode(
             "utf-8", "replace"
         )
         if not raw.strip():
           return f"error: file is empty or unreadable at {path}"
         return clip_text(raw)
+      if name == "read_image":
+        path = args.get("path")
+        if not path:
+          return "error: read_image requires path"
+        if len(self._pending_images) >= MAX_PENDING_IMAGES:
+          return (
+              f"error: max {MAX_PENDING_IMAGES} images per turn; view fewer"
+              " images at once or call read_image in the next turn"
+          )
+        path_str = str(path)
+        data = await self.session.read_file(self._path(path_str))
+        if not data:
+          return f"error: image is empty or unreadable at {path_str}"
+        if len(data) > MAX_IMAGE_BYTES:
+          return (
+              f"error: image {path_str} is {len(data) // 1024} KB (limit"
+              f" {MAX_IMAGE_BYTES // 1024} KB)"
+          )
+        mime = detect_image_mime(data, path_str)
+        if not mime:
+          return (
+              f"error: {path_str} is not a supported image (PNG, JPEG, WebP,"
+              " GIF); render PDF/CAD pages to PNG first"
+          )
+        detail = str(args.get("detail") or "high")
+        if detail not in ("auto", "low", "high"):
+          detail = "auto"
+        self._pending_images.append({
+            "path": path_str,
+            "mime": mime,
+            "size_kb": max(1, len(data) // 1024),
+            "detail": detail,
+            "data_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
+        })
+        self.image_reads += 1
+        return (
+            f"loaded image {path_str} ({mime}, {max(1, len(data) // 1024)} KB,"
+            f" detail={detail}) — attached in the next user message"
+        )
+      if name in ("write_file", "edit_file") and self.read_only_only:
+        return f"error: {name} is disabled in this read-only stage"
       if name == "write_file":
         if "path" not in args or "content" not in args:
           return "error: write_file requires path and content"
@@ -246,8 +401,14 @@ def worker_tools(mcp: MCPBridge | None) -> list[dict[str, Any]]:
   return tools
 
 
-def read_only_tools(mcp: MCPBridge | None, allow_mcp: bool = False) -> list:
+def read_only_tools(
+    mcp: MCPBridge | None,
+    allow_mcp: bool = False,
+    read_only_only: bool = False,
+) -> list:
   tools = list(READ_ONLY_TOOLS)
   if allow_mcp and mcp and mcp.mcp:
-    tools.extend(mcp.planner_tool_defs())
+    tools.extend(
+        mcp.read_only_tool_defs() if read_only_only else mcp.planner_tool_defs()
+    )
   return tools
