@@ -27,6 +27,10 @@ TOOL_RESULT_CHARS = 30_000
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_PENDING_IMAGES = 4
 MAX_CONTEXT_IMAGES = 6
+PROACTIVE_TRIM_TOKENS = int(os.environ.get("PROACTIVE_TRIM_TOKENS", "160000"))
+TOKEN_COMPACT_AT = int(os.environ.get("TOKEN_COMPACT_AT", "70000000"))
+TOKEN_CAP_TOTAL = int(os.environ.get("TOKEN_CAP_TOTAL", "100000000"))
+CACHE_BREAKPOINTS_MAX = 4
 RETRY_WAITS = (5, 15, 30, 60, 120)
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
