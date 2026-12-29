@@ -42,6 +42,27 @@ MAX_NUDGES = 3
 MAX_EMPTY_NUDGES = 3
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 CACHE_MARK = "claude" in MODEL.lower()
+_DISABLED_EFFORT = frozenset({"", "none", "off", "disabled", "false", "0"})
+_GEMINI_EFFORT = frozenset({"low", "medium", "high"})
+_CLAUDE_EFFORT = frozenset({"low", "medium", "high", "max"})
+
+
+def reasoning_effort_value(
+    model: str | None = None, effort: str | None = None
+) -> str | None:
+  """Return a reasoning_effort the target model accepts, or None to omit it."""
+  raw = EFFORT if effort is None else effort
+  if raw is None:
+    return None
+  value = str(raw).strip().lower()
+  if value in _DISABLED_EFFORT:
+    return None
+  name = (model or MODEL).lower()
+  if "gemini" in name:
+    return value if value in _GEMINI_EFFORT else None
+  if "claude" in name:
+    return value if value in _CLAUDE_EFFORT else None
+  return value
 
 PLAN_SHARE = 0.1
 CHECK_SHARE = 0.25
