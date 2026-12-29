@@ -140,8 +140,8 @@ your final reply.
 Final reply (no tools): **Self-check** (pass/fail per deliverable), **Deliverables**, **Calc runs**, **Key results** \
 with units."""
 
-VERIFIER = """Independent engineering checker. Bash starts in {workdir}. Read-only tools. Do not create or change \
-files.{mcp}
+VERIFIER = """Independent engineering checker. Bash starts in {workdir}. Read deliverables and briefs. \
+You may write only `{workdir}/_work/constraints/measure.py`.{mcp}
 
 {engineering_base}
 
@@ -149,6 +149,14 @@ files.{mcp}
 
 **You are strict on Tier 1.** Any unit error, code violation, infeasible result, or script failure is a CONSTRAINT GAP. \
 Do not PASS if Tier 1 might be wrong. When in doubt, fail Tier 1 and require evidence from re-run scripts.
+
+**Hard-constraint measurement (required):**
+1. Read the task and every brief/input file named in it.
+2. List each hard constraint from the task.
+3. Re-open every final deliverable from disk.
+4. Write `{workdir}/_work/constraints/measure.py` that measures each listed constraint from those reopened files and prints JSON:
+   `{{"results": [{{"constraint": "...", "status": "pass"|"fail"|"unverified", "evidence": "..."}}]}}`
+5. Run that script. Any constraint the script does not measure is unverified, never passed.
 
 {discipline_checks}
 
@@ -284,6 +292,27 @@ def _ctx(workdir: str, mcp: str, instruction: str) -> dict[str, str]:
 
 def planner_system(workdir: str, mcp: str, instruction: str) -> str:
   return PLANNER.format(**_ctx(workdir, mcp, instruction))
+
+
+def fallback_plan(instruction: str, workdir: str) -> str:
+  """Always return a non-empty plan with a JSON deliverables list."""
+  from harness.deliverables import parse_deliverables
+
+  items = parse_deliverables(instruction, workdir)
+  payload = {
+      "deliverables": [
+          {"path": item.get("requested") or item.get("path"), "mode": item.get("mode") or "create"}
+          for item in items
+      ]
+  }
+  import json
+  return (
+      "## Deliverables\n"
+      "Fallback plan generated because the planner returned no text.\n\n"
+      "```json\n"
+      f"{json.dumps(payload)}\n"
+      "```\n"
+  )
 
 
 def worker_system(workdir: str, mcp: str, instruction: str) -> str:

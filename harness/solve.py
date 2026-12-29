@@ -17,7 +17,7 @@ from harness import deliverables
 from harness import prompts
 from harness.agent import agent, conversation_system, past_stop
 from harness.mcp import MCPBridge
-from harness.tools import ToolExecutor, read_only_tools, worker_tools
+from harness.tools import ToolExecutor, read_only_tools, verifier_tools, worker_tools
 
 
 async def _calc_manifest(session: taskbridge.Session, executor: ToolExecutor) -> str:
@@ -208,7 +208,9 @@ async def _run_constraint_check(
     await session.write_file(script_path, source)
     await session.write_file(task_path, task)
     await session.write_file(paths_path, json.dumps(paths))
-    result = await session.exec(f"python3 {script_path} {task_path} {paths_path}")
+    result = await session.exec(
+        f"python3 {script_path} {task_path} {paths_path} {session.workdir}"
+    )
     output = (result.get("output") or "").strip()
     report = json.loads(output.splitlines()[-1] if output else "{}")
   except (taskbridge.TaskError, OSError, ValueError) as exc:
@@ -223,9 +225,17 @@ async def _run_constraint_check(
         "unverified": [],
         "failures": [],
     }
-  if report.get("status") != "pass":
-    report["ok"] = False
-  return report
+  measure_path = posixpath.join(session.workdir, "_work", "constraints", "measure.py")
+  measurements: list[dict] = []
+  try:
+    measured = await session.exec(f"python3 {measure_path}")
+    payload = json.loads((measured.get("output") or "").strip().splitlines()[-1])
+    rows = payload.get("results") if isinstance(payload, dict) else payload
+    if isinstance(rows, list):
+      measurements = [row for row in rows if isinstance(row, dict)]
+  except (taskbridge.TaskError, ValueError, IndexError):
+    measurements = []
+  return constraints.merge_measurements(report, measurements)
 
 
 async def solve(session: taskbridge.Session) -> str:
@@ -238,6 +248,7 @@ async def solve(session: taskbridge.Session) -> str:
       planner_only=True,
   )
   read_executor = ToolExecutor(session, None, read_only_only=True)
+  measure_executor = ToolExecutor(session, None, measure_only=True)
   audit_executor = ToolExecutor(
       session,
       mcp if mcp.read_only_mcp else None,
@@ -247,7 +258,9 @@ async def solve(session: taskbridge.Session) -> str:
 
   calc_path = prompts.calc_dir(session.workdir)
   try:
-    await session.exec(f"mkdir -p {calc_path}")
+    await session.exec(
+        f"mkdir -p {calc_path} {posixpath.join(session.workdir, '_work', 'constraints')}"
+    )
     await session.write_file(
         prompts.calc_log_path(session.workdir),
         prompts.CALC_LOG_HEADER,
@@ -315,9 +328,9 @@ async def solve(session: taskbridge.Session) -> str:
             prompts.verifier_system(session.workdir, "", task),
             f"{body}\n\n{extra}" if extra else body,
         ),
-        read_only_tools(None),
+        verifier_tools(None),
         deadline,
-        read_executor,
+        measure_executor,
         role=role,
     )
 
@@ -423,7 +436,7 @@ async def solve(session: taskbridge.Session) -> str:
 
   if trivial:
     await session.log("--- stage: planner skipped (trivial task) ---")
-    plan = ""
+    plan = prompts.fallback_plan(task, session.workdir)
   else:
     await session.log("--- stage: planner ---")
     plan = await agent(
@@ -437,7 +450,14 @@ async def solve(session: taskbridge.Session) -> str:
         planner_executor,
         role="planner",
         max_turns=config.PLANNER_MAX_TURNS,
+        last_turn_prompt=(
+            "This is your last planner turn. Do not call tools. Reply with the"
+            " final plan and the fenced JSON deliverables list."
+        ),
     )
+    if not (plan or "").strip():
+      plan = prompts.fallback_plan(task, session.workdir)
+      await session.log("planner returned an empty plan; using fallback plan")
     await session.log(f"plan preview: {plan[:800]}")
   manifest_items = deliverables.select_deliverables(
       task, plan, session.workdir, preexisting
@@ -611,18 +631,36 @@ async def solve(session: taskbridge.Session) -> str:
         session, task, [str(item.get("path")) for item in manifest_items]
     )
     await session.log(constraints.constraint_report_text(constraint_report)[:1200])
-    if constraint_report.get("status") != "pass":
+    if constraint_report.get("failures"):
       last_verdict = (
           (last_verdict + "\n" if last_verdict else "")
-          + "CONSTRAINT GAPS:\n"
-          + constraints.constraint_report_text(constraint_report)
+          + constraints.constraint_gaps_block(constraint_report)
       )
+    elif constraint_report.get("unverified") and time_for(config.WRAP_UP_SEC):
+      await session.log("--- stage: verifier follow-up for unverified constraints ---")
+      last_verdict = await run_verifier(
+          summary,
+          "verifier-unverified",
+          until(config.WRAP_UP_SEC),
+          "Measure every unverified hard constraint from the reopened"
+          " deliverable. Do not mark an unmeasured item as passed.\n"
+          + constraints.constraint_report_text(constraint_report),
+      )
+      constraint_report = await _run_constraint_check(
+          session, task, [str(item.get("path")) for item in manifest_items]
+      )
+      await session.log(constraints.constraint_report_text(constraint_report)[:1200])
+      if constraint_report.get("failures"):
+        last_verdict = (
+            (last_verdict + "\n" if last_verdict else "")
+            + constraints.constraint_gaps_block(constraint_report)
+        )
 
   skip_polish = (
       deliverables.gate_allows_early_exit(gate_report)
       and prompts.is_verifier_pass(last_verdict)
       and not prompts.has_tier1_gaps(last_verdict)
-      and constraint_report.get("status") == "pass"
+      and not constraint_report.get("failures")
   )
   if skip_polish:
     await session.log(
@@ -724,11 +762,10 @@ async def solve(session: taskbridge.Session) -> str:
         session, task, [str(item.get("path")) for item in manifest_items]
     )
     await session.log(constraints.constraint_report_text(constraint_report)[:1200])
-    if constraint_report.get("status") != "pass":
+    if constraint_report.get("failures"):
       last_verdict = (
           (last_verdict + "\n" if last_verdict else "")
-          + "CONSTRAINT GAPS:\n"
-          + constraints.constraint_report_text(constraint_report)
+          + constraints.constraint_gaps_block(constraint_report)
       )
 
   if time_for(config.WRAP_UP_SEC) and not stop_now():
