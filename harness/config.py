@@ -32,6 +32,10 @@ TOKEN_COMPACT_AT = int(os.environ.get("TOKEN_COMPACT_AT", "70000000"))
 TOKEN_CAP_TOTAL = int(os.environ.get("TOKEN_CAP_TOTAL", "100000000"))
 CACHE_BREAKPOINTS_MAX = 4
 RETRY_WAITS = (5, 15, 30, 60, 120)
+STREAM = os.environ.get("STREAM", "1") != "0"
+# Abort a stream that transfers no bytes; keep this well under the 30-minute
+# egress-proxy idle cutoff while allowing multi-minute silent reasoning.
+STREAM_SILENCE_SEC = int(os.environ.get("STREAM_SILENCE_SEC", "480"))
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
     r"|exceed[^.]{0,40}(token|context)",
