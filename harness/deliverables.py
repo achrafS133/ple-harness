@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import math
@@ -121,6 +122,7 @@ def parse_deliverables(instruction: str, workdir: str) -> list[dict[str, Any]]:
         "requested": raw,
         "format": _format_of(abs_path),
         "required": True,
+        "mode": "modify" if asks_inplace_modify(instruction, abs_path) else "create",
     }
   return [found[key] for key in sorted(found)]
 
@@ -137,7 +139,11 @@ def merge_deliverables(
   return [merged[key] for key in sorted(merged)]
 
 
-def _item_for(path: str, workdir: str) -> dict[str, Any] | None:
+def normalize_mode(value: Any) -> str:
+  return "modify" if str(value or "create").strip().lower() == "modify" else "create"
+
+
+def _item_for(path: str, workdir: str, mode: str = "create") -> dict[str, Any] | None:
   raw = _norm_rel(str(path or ""))
   if not raw or raw.startswith("http"):
     return None
@@ -149,22 +155,26 @@ def _item_for(path: str, workdir: str) -> dict[str, Any] | None:
       "requested": raw,
       "format": _format_of(abs_path),
       "required": True,
+      "mode": normalize_mode(mode),
   }
 
 
-def _paths_from_json_obj(data: Any) -> list[str]:
+def _entries_from_json_obj(data: Any) -> list[dict[str, str]]:
   if isinstance(data, list):
-    paths: list[str] = []
+    entries: list[dict[str, str]] = []
     for item in data:
       if isinstance(item, str):
-        paths.append(item)
+        entries.append({"path": item, "mode": "create"})
       elif isinstance(item, dict) and item.get("path"):
-        paths.append(str(item["path"]))
-    return paths
+        entries.append({
+            "path": str(item["path"]),
+            "mode": normalize_mode(item.get("mode")),
+        })
+    return entries
   if isinstance(data, dict):
     for key in ("deliverables", "outputs", "paths"):
       if key in data:
-        return _paths_from_json_obj(data[key])
+        return _entries_from_json_obj(data[key])
   return []
 
 
@@ -187,8 +197,8 @@ def parse_planner_deliverables(plan: str, workdir: str) -> list[dict[str, Any]]:
       data = json.loads(raw_json)
     except ValueError:
       continue
-    for path in _paths_from_json_obj(data):
-      item = _item_for(path, workdir)
+    for entry in _entries_from_json_obj(data):
+      item = _item_for(entry["path"], workdir, entry.get("mode", "create"))
       if item:
         found[item["path"]] = item
     if found:
@@ -215,17 +225,71 @@ def asks_inplace_modify(instruction: str, path: str) -> bool:
 def exclude_preexisting(
     items: list[dict[str, Any]],
     preexisting: set[str] | list[str] | None,
-    instruction: str,
+    instruction: str = "",
 ) -> list[dict[str, Any]]:
-  """Drop snapshot input files unless the task asks to modify them in place."""
+  """Keep pre-existing files only when the planner marked them modify."""
+  del instruction  # Mode comes from the planner JSON, not filename mentions.
   existing = {posixpath.normpath(str(path)) for path in (preexisting or [])}
   kept: list[dict[str, Any]] = []
   for item in items:
     path = posixpath.normpath(str(item.get("path") or ""))
-    if path in existing and not asks_inplace_modify(instruction, path):
+    mode = normalize_mode(item.get("mode"))
+    if path in existing and mode != "modify":
       continue
-    kept.append(item)
+    kept.append({**item, "mode": mode})
   return kept
+
+
+def file_sha256(path: str) -> str:
+  digest = hashlib.sha256()
+  with open(path, "rb") as handle:
+    for chunk in iter(lambda: handle.read(1 << 16), b""):
+      digest.update(chunk)
+  return digest.hexdigest()
+
+
+def attach_modify_hashes(
+    items: list[dict[str, Any]],
+    root: str | None = None,
+) -> list[dict[str, Any]]:
+  """Record SHA-256 baselines for modify targets before the worker starts."""
+  attached: list[dict[str, Any]] = []
+  for item in items:
+    row = dict(item)
+    row["mode"] = normalize_mode(row.get("mode"))
+    if row["mode"] == "modify":
+      path = str(row.get("path") or "")
+      local = os.path.join(root, path.lstrip("/")) if root else path
+      if path and os.path.isfile(local):
+        row["baseline_sha256"] = file_sha256(local)
+    attached.append(row)
+  return attached
+
+
+def restore_modify_baselines(
+    items: list[dict[str, Any]],
+    baselines: dict[str, str] | None,
+    workdir: str = "",
+) -> list[dict[str, Any]]:
+  """Reapply pre-worker SHA-256 values after the worker rewrites the manifest."""
+  stored = {
+      posixpath.normpath(str(path)): digest
+      for path, digest in (baselines or {}).items()
+      if path and digest
+  }
+  restored: list[dict[str, Any]] = []
+  for item in items:
+    row = dict(item)
+    path = str(row.get("path") or "")
+    if workdir and path:
+      path = resolve_path(workdir, path)
+      row["path"] = path
+    row["mode"] = normalize_mode(row.get("mode"))
+    digest = stored.get(posixpath.normpath(path)) if path else None
+    if row["mode"] == "modify" and digest:
+      row["baseline_sha256"] = digest
+    restored.append(row)
+  return restored
 
 
 def select_deliverables(
@@ -459,6 +523,16 @@ def evaluate_manifest(
       local = os.path.join(root, path.lstrip("/"))
     checked.append(path)
     failures.extend(check_one(local))
+    if normalize_mode(item.get("mode")) == "modify":
+      baseline = str(item.get("baseline_sha256") or "")
+      if baseline and os.path.isfile(local) and file_sha256(local) == baseline:
+        failures.append(
+            _issue(
+                path,
+                "modify target unchanged",
+                "edit the existing file in place so its SHA-256 changes",
+            )
+        )
   if not checked:
     return {
         "ok": False,
@@ -491,7 +565,23 @@ def gate_allows_early_exit(report: dict[str, Any] | None) -> bool:
   return bool(report.get("ok")) and report.get("status", "pass") == "pass"
 
 
+def completion_repair_budget(report: dict[str, Any] | None, unknown_repairs_used: int) -> int:
+  """Unknown gates get one repair round per task; other failures keep the normal cap."""
+  if report and report.get("status") == "unknown":
+    return 0 if unknown_repairs_used >= 1 else 1
+  from harness import config
+  return config.MAX_COMPLETION_REPAIR_ROUNDS
+
+
 def repair_prompt(report: dict[str, Any]) -> str:
+  if report.get("status") == "unknown":
+    return (
+        "STOP: the deliverable list is unknown. Add the real output paths to"
+        " `_work/deliverables.json` as objects"
+        ' `{"path": "...", "mode": "create"}` or'
+        ' `{"path": "...", "mode": "modify"}`.'
+        " Write or update those files, then re-check. Do not finish yet."
+    )
   lines = [
       "STOP: required deliverables are missing, empty, or failed format checks.",
       "Do not finish. Write or repair each path below, then re-check:",
@@ -511,7 +601,7 @@ def repair_prompt(report: dict[str, Any]) -> str:
 
 # Self-contained checker executed inside the task container (no harness imports).
 CONTAINER_CHECK_SCRIPT = r'''
-import csv, io, json, math, os, py_compile, re, sys, zipfile
+import csv, hashlib, io, json, math, os, py_compile, re, sys, zipfile
 from xml.etree import ElementTree
 
 MANIFEST = sys.argv[1]
@@ -652,6 +742,19 @@ def main():
             continue
         checked.append(path)
         failures.extend(check_one(path))
+        mode = str(item.get("mode") or "create").strip().lower()
+        baseline = str(item.get("baseline_sha256") or "")
+        if mode == "modify" and baseline and os.path.isfile(path):
+            digest = hashlib.sha256()
+            with open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 16), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() == baseline:
+                failures.append(issue(
+                    path,
+                    "modify target unchanged",
+                    "edit the existing file in place so its SHA-256 changes",
+                ))
     if not checked:
         json.dump({
             "ok": False,

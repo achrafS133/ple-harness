@@ -104,11 +104,11 @@ Plan sections (use headings):
 4. **Calculation plan** — every Python script under {calc_dir}: filename, inputs, `python3 ...` command, expected \
 stdout lines / numeric outputs
 5. **Verification** — how scripts and deliverables will be re-run and compared
-End the plan with a fenced JSON block listing only files the worker must create or explicitly modify in place:
+End the plan with a fenced JSON block listing only files the worker must create or modify:
 ```json
-{{"deliverables": ["relative/or/absolute/output.ext"]}}
+{{"deliverables": [{{"path": "relative/or/absolute/output.ext", "mode": "create"}}, {{"path": "existing/input.ext", "mode": "modify"}}]}}
 ```
-Do not list provided input files unless the task asks to modify them in place.
+Plain path strings are treated as `"create"`. Mark a pre-existing file `"modify"` only when the worker must change that file. Do not list other provided input files.
 {mcp}"""
 
 WORKER = """Licensed-practice engineer in a Linux container (no internet). Bash starts in {workdir}.{mcp}
