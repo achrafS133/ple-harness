@@ -310,7 +310,7 @@ async def agent(
   # Keep the tool list, reasoning effort, and system prompt constant for this role.
   tool_list = list(tools) if tools else None
   tool_choice = "auto" if tool_list else "none"
-  reasoning_effort = config.EFFORT
+  reasoning_effort = config.reasoning_effort_value()
   turn = 0
   left0 = session.time_left()
   clock = f" | ~{int(left0 // 60)}min left" if left0 is not None else ""
@@ -359,7 +359,7 @@ async def agent(
         "tool_choice": tool_choice,
         "max_completion_tokens": config.MAX_OUTPUT_TOKENS,
     }
-    if reasoning_effort and str(reasoning_effort).lower() not in ("none", "off"):
+    if reasoning_effort:
       create_kwargs["reasoning_effort"] = reasoning_effort
     try:
       reply = await asyncio.wait_for(
