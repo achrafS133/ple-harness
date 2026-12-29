@@ -14,6 +14,7 @@ import os
 import posixpath
 import py_compile
 import re
+import shlex
 import zipfile
 from typing import Any
 from xml.etree import ElementTree
@@ -52,6 +53,7 @@ _SKIP_DIR_RE = re.compile(
     re.I,
 )
 _CALC_PY_RE = re.compile(r"(^|/)_work/calcs/", re.I)
+_SHA256SUM_RE = re.compile(r"^([0-9a-fA-F]{64}) [ *](.*)$")
 _XLSX_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NULL!", "#NUM!")
 _NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 
@@ -238,6 +240,72 @@ def exclude_preexisting(
       continue
     kept.append({**item, "mode": mode})
   return kept
+
+
+def reject_preexisting_creates(
+    items: list[dict[str, Any]],
+    preexisting: set[str] | list[str] | None,
+    workdir: str = "",
+) -> tuple[list[dict[str, Any]], list[str]]:
+  """Drop reloaded create entries whose paths existed before the worker started."""
+  existing = {posixpath.normpath(str(path)) for path in (preexisting or [])}
+  kept: list[dict[str, Any]] = []
+  rejected: list[str] = []
+  for item in items:
+    row = dict(item)
+    path = str(row.get("path") or "")
+    if workdir and path:
+      path = resolve_path(workdir, path)
+      row["path"] = path
+    path = posixpath.normpath(path) if path else ""
+    row["mode"] = normalize_mode(row.get("mode"))
+    if path and path in existing and row["mode"] != "modify":
+      rejected.append(path)
+      continue
+    kept.append(row)
+  return kept, rejected
+
+
+def modify_hash_targets(items: list[dict[str, Any]]) -> list[str]:
+  """Return only modify-mode paths; other preexisting files stay a path list."""
+  targets: list[str] = []
+  seen: set[str] = set()
+  for item in items:
+    if normalize_mode(item.get("mode")) != "modify":
+      continue
+    path = posixpath.normpath(str(item.get("path") or ""))
+    if path and path not in seen:
+      seen.add(path)
+      targets.append(path)
+  return targets
+
+
+def sha256sum_command(paths: list[str]) -> str:
+  quoted = " ".join(shlex.quote(path) for path in paths)
+  return f"sha256sum -- {quoted}"
+
+
+def parse_sha256sum_output(text: str) -> dict[str, str]:
+  hashes: dict[str, str] = {}
+  for raw in (text or "").splitlines():
+    match = _SHA256SUM_RE.match(raw.rstrip("\n"))
+    if not match:
+      continue
+    digest, path = match.group(1).lower(), match.group(2)
+    if path:
+      hashes[posixpath.normpath(path)] = digest
+  return hashes
+
+
+def missing_modify_baselines(items: list[dict[str, Any]]) -> list[str]:
+  missing: list[str] = []
+  for item in items:
+    if normalize_mode(item.get("mode")) != "modify":
+      continue
+    path = str(item.get("path") or "")
+    if path and not str(item.get("baseline_sha256") or "").strip():
+      missing.append(path)
+  return missing
 
 
 def file_sha256(path: str) -> str:
@@ -514,6 +582,7 @@ def evaluate_manifest(
   """Check every required deliverable. `root` remaps absolute paths for offline tests."""
   failures: list[dict[str, str]] = []
   checked: list[str] = []
+  missing_baseline = False
   for item in manifest.get("deliverables") or []:
     path = str(item.get("path") or "")
     if not path:
@@ -525,7 +594,16 @@ def evaluate_manifest(
     failures.extend(check_one(local))
     if normalize_mode(item.get("mode")) == "modify":
       baseline = str(item.get("baseline_sha256") or "")
-      if baseline and os.path.isfile(local) and file_sha256(local) == baseline:
+      if not baseline:
+        missing_baseline = True
+        failures.append(
+            _issue(
+                path,
+                "modify target missing baseline hash",
+                "record the pre-worker SHA-256 with sha256sum before editing",
+            )
+        )
+      elif os.path.isfile(local) and file_sha256(local) == baseline:
         failures.append(
             _issue(
                 path,
@@ -545,6 +623,13 @@ def evaluate_manifest(
                 "list required output paths in the planner JSON and deliverables manifest",
             )
         ],
+    }
+  if missing_baseline:
+    return {
+        "ok": False,
+        "status": "unknown",
+        "checked": checked,
+        "failures": failures,
     }
   return {
       "ok": not failures,
@@ -575,6 +660,15 @@ def completion_repair_budget(report: dict[str, Any] | None, unknown_repairs_used
 
 def repair_prompt(report: dict[str, Any]) -> str:
   if report.get("status") == "unknown":
+    failures = report.get("failures") or []
+    if any("baseline" in str(item.get("problem") or "") for item in failures):
+      return (
+          "STOP: a modify deliverable is missing its pre-worker SHA-256 baseline."
+          " Keep each `_work/deliverables.json` entry as"
+          ' `{"path": "...", "mode": "create"}` or'
+          ' `{"path": "...", "mode": "modify"}`.'
+          " Do not finish yet."
+      )
     return (
         "STOP: the deliverable list is unknown. Add the real output paths to"
         " `_work/deliverables.json` as objects"
@@ -736,6 +830,7 @@ def main():
     manifest = json.load(open(MANIFEST, "r", encoding="utf-8"))
     failures = []
     checked = []
+    missing_baseline = False
     for item in manifest.get("deliverables") or []:
         path = item.get("path") or ""
         if not path:
@@ -744,17 +839,25 @@ def main():
         failures.extend(check_one(path))
         mode = str(item.get("mode") or "create").strip().lower()
         baseline = str(item.get("baseline_sha256") or "")
-        if mode == "modify" and baseline and os.path.isfile(path):
-            digest = hashlib.sha256()
-            with open(path, "rb") as handle:
-                for chunk in iter(lambda: handle.read(1 << 16), b""):
-                    digest.update(chunk)
-            if digest.hexdigest() == baseline:
+        if mode == "modify":
+            if not baseline:
+                missing_baseline = True
                 failures.append(issue(
                     path,
-                    "modify target unchanged",
-                    "edit the existing file in place so its SHA-256 changes",
+                    "modify target missing baseline hash",
+                    "record the pre-worker SHA-256 with sha256sum before editing",
                 ))
+            elif os.path.isfile(path):
+                digest = hashlib.sha256()
+                with open(path, "rb") as handle:
+                    for chunk in iter(lambda: handle.read(1 << 16), b""):
+                        digest.update(chunk)
+                if digest.hexdigest() == baseline:
+                    failures.append(issue(
+                        path,
+                        "modify target unchanged",
+                        "edit the existing file in place so its SHA-256 changes",
+                    ))
     if not checked:
         json.dump({
             "ok": False,
@@ -765,6 +868,14 @@ def main():
                 "no deliverable paths listed",
                 "list required output paths in the planner JSON and deliverables manifest",
             )],
+        }, sys.stdout)
+        return
+    if missing_baseline:
+        json.dump({
+            "ok": False,
+            "status": "unknown",
+            "checked": checked,
+            "failures": failures,
         }, sys.stdout)
         return
     json.dump({

@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import posixpath
 
@@ -89,19 +88,18 @@ async def _write_manifest(
   return path
 
 
-async def _hash_paths(
+async def _sha256sum_paths(
     session: taskbridge.Session,
-    paths: set[str] | list[str],
+    paths: list[str],
 ) -> dict[str, str]:
-  hashes: dict[str, str] = {}
-  for path in paths:
-    key = posixpath.normpath(str(path))
-    try:
-      data = await session.read_file(key)
-    except taskbridge.TaskError:
-      continue
-    hashes[key] = hashlib.sha256(data).hexdigest()
-  return hashes
+  targets = [posixpath.normpath(str(path)) for path in paths if path]
+  if not targets:
+    return {}
+  try:
+    result = await session.exec(deliverables.sha256sum_command(targets))
+  except taskbridge.TaskError:
+    return {}
+  return deliverables.parse_sha256sum_output(str(result.get("output") or ""))
 
 
 async def _attach_modify_hashes(
@@ -111,23 +109,22 @@ async def _attach_modify_hashes(
 ) -> list[dict]:
   attached: list[dict] = []
   stored = dict(baselines or {})
+  missing = [
+      path for path in deliverables.modify_hash_targets(items) if path not in stored
+  ]
+  if missing:
+    stored.update(await _sha256sum_paths(session, missing))
   for item in items:
     row = dict(item)
     row["mode"] = deliverables.normalize_mode(row.get("mode"))
     path = posixpath.normpath(str(row.get("path") or ""))
     if row["mode"] == "modify" and path:
-      digest = stored.get(path)
-      if not digest:
-        try:
-          data = await session.read_file(path)
-          digest = hashlib.sha256(data).hexdigest()
-        except taskbridge.TaskError:
-          digest = ""
+      digest = stored.get(path) or ""
       if digest:
         row["baseline_sha256"] = digest
-        stored[path] = digest
       else:
         row.pop("baseline_sha256", None)
+        await session.log(f"modify baseline missing: {path}")
     attached.append(row)
   return attached
 
@@ -346,6 +343,15 @@ async def solve(session: taskbridge.Session) -> str:
         reloaded = deliverables.restore_modify_baselines(
             reloaded, modify_baselines, session.workdir
         )
+        reloaded, rejected = deliverables.reject_preexisting_creates(
+            reloaded, preexisting, session.workdir
+        )
+        if rejected:
+          await session.log(
+              "rejected preexisting create paths: " + ", ".join(rejected)
+          )
+        for path in deliverables.missing_modify_baselines(reloaded):
+          await session.log(f"modify baseline missing: {path}")
         manifest_items[:] = reloaded
         try:
           await _write_manifest(session, manifest_items)
@@ -396,7 +402,13 @@ async def solve(session: taskbridge.Session) -> str:
   manifest_items = deliverables.exclude_preexisting(
       manifest_items, preexisting, task
   )
-  modify_baselines = await _hash_paths(session, preexisting)
+  preexisting_paths = sorted(preexisting)
+  await session.log(
+      f"pre-worker snapshot: {len(preexisting_paths)} path(s)"
+  )
+  modify_baselines = await _sha256sum_paths(
+      session, deliverables.modify_hash_targets(manifest_items)
+  )
   manifest_items = await _attach_modify_hashes(
       session, manifest_items, modify_baselines
   )

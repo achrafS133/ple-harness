@@ -17,11 +17,16 @@ from harness.deliverables import (
     evaluate_manifest,
     file_sha256,
     gate_allows_early_exit,
+    missing_modify_baselines,
+    modify_hash_targets,
     parse_deliverables,
     parse_planner_deliverables,
+    parse_sha256sum_output,
+    reject_preexisting_creates,
     repair_prompt,
     restore_modify_baselines,
     select_deliverables,
+    sha256sum_command,
 )
 
 
@@ -384,3 +389,98 @@ def test_container_script_fails_unchanged_modify_target(tmp_path: Path):
   report = json.loads(proc.stdout)
   assert report["ok"] is False
   assert any("unchanged" in item["problem"] for item in report["failures"])
+
+
+def test_sha256sum_hashes_only_modify_targets_including_file_over_10mb(tmp_path: Path):
+  modify_path = tmp_path / "inputs" / "model.bin"
+  other_path = tmp_path / "docs" / "notes.txt"
+  modify_path.parent.mkdir(parents=True, exist_ok=True)
+  other_path.parent.mkdir(parents=True, exist_ok=True)
+  modify_path.write_bytes(b"a" * (10 * 1024 * 1024 + 1))
+  other_path.write_text("provided input\n", encoding="utf-8")
+  items = [
+      {"path": str(modify_path), "mode": "modify"},
+      {"path": str(other_path), "mode": "create"},
+      {"path": str(tmp_path / "output" / "summary.csv"), "mode": "create"},
+  ]
+  targets = modify_hash_targets(items)
+  assert targets == [str(modify_path)]
+  assert str(other_path) not in targets
+  command = sha256sum_command(targets)
+  assert command.startswith("sha256sum -- ")
+  assert str(modify_path) in command
+  assert str(other_path) not in command
+  import subprocess
+
+  proc = subprocess.run(
+      ["sha256sum", "--", str(modify_path)],
+      check=True,
+      capture_output=True,
+      text=True,
+  )
+  parsed = parse_sha256sum_output(proc.stdout)
+  digest = parsed[str(modify_path)]
+  assert digest == file_sha256(str(modify_path))
+  assert modify_path.stat().st_size > 10 * 1024 * 1024
+  preexisting_paths = [str(modify_path), str(other_path)]
+  assert other_path.name in {Path(path).name for path in preexisting_paths}
+
+
+def test_missing_modify_baseline_sets_unknown_not_pass(tmp_path: Path):
+  path = tmp_path / "sheet.csv"
+  _write(path, "item,qty\nbeam,2\n")
+  items = [{"path": str(path), "mode": "modify"}]
+  assert missing_modify_baselines(items) == [str(path)]
+  report = evaluate_manifest({"deliverables": items})
+  assert report["ok"] is False
+  assert report["status"] == "unknown"
+  assert report["status"] != "pass"
+  assert any("baseline" in item["problem"] for item in report["failures"])
+  prompt = repair_prompt(report)
+  assert "baseline" in prompt
+
+
+def test_container_script_missing_modify_baseline_is_unknown(tmp_path: Path):
+  path = tmp_path / "sheet.csv"
+  _write(path, "item,qty\nbeam,2\n")
+  manifest_path = tmp_path / "deliverables.json"
+  script_path = tmp_path / "check_deliverables.py"
+  manifest_path.write_text(
+      json.dumps({"deliverables": [{"path": str(path), "mode": "modify"}]}),
+      encoding="utf-8",
+  )
+  script_path.write_text(CONTAINER_CHECK_SCRIPT, encoding="utf-8")
+  import subprocess
+  import sys
+
+  proc = subprocess.run(
+      [sys.executable, str(script_path), str(manifest_path)],
+      check=False,
+      capture_output=True,
+      text=True,
+  )
+  assert proc.returncode == 0, proc.stderr
+  report = json.loads(proc.stdout)
+  assert report["ok"] is False
+  assert report["status"] == "unknown"
+  assert any("baseline" in item["problem"] for item in report["failures"])
+
+
+def test_reload_rejects_create_entries_that_existed_before_worker():
+  preexisting = {
+      "/app/files/task/inputs/schedule.xlsx",
+      "/app/files/task/docs/site_plan.pdf",
+  }
+  reloaded = [
+      {"path": "inputs/schedule.xlsx", "mode": "create"},
+      {"path": "docs/site_plan.pdf", "mode": "modify"},
+      {"path": "output/model.ifc", "mode": "create"},
+  ]
+  kept, rejected = reject_preexisting_creates(
+      reloaded, preexisting, "/app/files/task"
+  )
+  kept_paths = {item["path"]: item["mode"] for item in kept}
+  assert "/app/files/task/inputs/schedule.xlsx" not in kept_paths
+  assert rejected == ["/app/files/task/inputs/schedule.xlsx"]
+  assert kept_paths["/app/files/task/docs/site_plan.pdf"] == "modify"
+  assert kept_paths["/app/files/task/output/model.ifc"] == "create"
