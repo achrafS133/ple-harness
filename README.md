@@ -88,7 +88,7 @@ Each task connection runs the same pipeline in `harness/solve.py`:
 |------|--------|----------------|
 | 1 | **Setup** | Connect task MCP servers; create `_work/calcs/` and seed `log.md`. |
 | 2 | **Planner** | Read-only exploration; plan deliverables, Tier-1 checks, and calc scripts. Parsed output paths are stored in `_work/deliverables.json`. |
-| 3 | **Worker** | Early-draft every required deliverable, then refine in place; run `python3`; append rows to `log.md`. |
+| 3 | **Worker** | Write a complete first version of every required deliverable early, then improve it in place (nudged once if none exists after 40% of `WORKER_TURN_BUDGET`); run `python3`; append rows to `log.md`. |
 | 4 | **Self-check** | Re-read deliverables and log; align numbers with scripts and plan. |
 | 5 | **Deliverable gate** | Deterministic path/format checks (zip, xlsx/csv, ifc, docx/pdf, py). IFC files are checked for balanced parentheses and valid `#` references, and common geometry (extrusions, profiles, point lists, polylines, directions) is walked for unbuildable shapes; if `ifcopenshell` is installed (optional), a sample of products is also meshed. Missing or broken files trigger up to 2 completion-repair rounds. |
 | 6 | **Blind auditor** | Fresh-context Tier-1 audit of sources + deliverables only; up to 2 targeted repair rounds. |
@@ -138,6 +138,7 @@ Set in `submission.yaml` under `env:` (optional overrides):
 | `MAX_OUTPUT_TOKENS` | `32000` | Max completion tokens per model call |
 | `MAX_FIX_ROUNDS` | `2` | Completeness/quality fix rounds after Tier-1 clears |
 | `OVERLOAD_RETRY_SEC` | `1800` | Seconds of backoff allowed while the model keeps returning 5xx |
+| `WORKER_TURN_BUDGET` | `50` | Reference worker length. After 40% of it, the worker is nudged once if no deliverable exists yet. It does not stop the worker; `0` disables the nudge |
 | `REASONING_EFFORT` | `max` (Claude) | Reasoning level override |
 
 At runtime the competition injects `MODEL_NAME`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and related variables — see [models.md](https://github.com/google/physical-engineerings-last-exam/blob/main/docs/models.md) in the official repo.

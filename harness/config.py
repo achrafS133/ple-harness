@@ -19,6 +19,10 @@ STOP_BEFORE_SEC = 90
 MAX_COMPLETION_REPAIR_ROUNDS = 2
 MAX_AUDIT_REPAIR_ROUNDS = 2
 PLANNER_MAX_TURNS = int(os.environ.get("PLANNER_MAX_TURNS", "8"))
+# Reference length of the worker stage, used only to time the draft nudge.
+# It does not stop the worker.
+WORKER_TURN_BUDGET = int(os.environ.get("WORKER_TURN_BUDGET", "50"))
+DRAFT_NUDGE_SHARE = 0.4
 AUDIT_CALC_DIR = "/tmp/audit_calcs"
 TIME_URGENT_SEC = 600
 # Stronger nudge: stop exploration, ship deliverables.
