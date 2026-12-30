@@ -19,6 +19,7 @@ from harness.stream import (
     error_payload,
     is_bad_request,
     is_daily_quota,
+    is_overloaded,
     is_retryable,
     jittered_wait,
     read_stream,
@@ -181,6 +182,58 @@ async def _sleep_retry(
   await asyncio.sleep(wait)
 
 
+class ModelUnavailable(Exception):
+  """Transient model errors outlasted the retries for one stage."""
+
+  def __init__(self, role: str, reason: str, partial: str = ""):
+    super().__init__(f"{role}: {reason}")
+    self.role = role
+    self.reason = reason
+    self.partial = partial
+
+
+class RetryWaits:
+  """Backoff schedule for one run of consecutive failures."""
+
+  def __init__(self):
+    self._waits = iter(config.RETRY_WAITS)
+    self.spent = 0.0
+
+  def __iter__(self):
+    return self
+
+  def __next__(self) -> float:
+    return next(self._waits)
+
+  def extended(self, exc: BaseException, left: float | None) -> float | None:
+    """Extra wait for a lasting outage, bounded by budget and task clock."""
+    if not config.RETRY_WAITS or not is_overloaded(exc):
+      return None
+    wait = max(float(config.RETRY_WAITS[-1]), config.OVERLOAD_MIN_WAIT_SEC)
+    if self.spent + wait > config.OVERLOAD_RETRY_SEC:
+      return None
+    if left is not None and left - wait < config.STOP_BEFORE_SEC + config.MIN_STEP_SEC:
+      return None
+    return wait
+
+
+def _next_wait(
+    waits: Any, exc: BaseException, left: float | None
+) -> tuple[float | None, bool]:
+  wait = next(waits, None)
+  if wait is None and isinstance(waits, RetryWaits):
+    return waits.extended(exc, left), True
+  return wait, False
+
+
+def _charge_wait(waits: Any, delay: float, extended: bool) -> float:
+  if extended:
+    delay = max(delay, config.OVERLOAD_MIN_WAIT_SEC)
+  if isinstance(waits, RetryWaits):
+    waits.spent += delay
+  return delay
+
+
 async def recover(
     session: taskbridge.Session,
     messages: list[dict[str, Any]],
@@ -201,17 +254,18 @@ async def recover(
     if is_daily_quota(exc, left):
       await session.log("quota exhausted")
       return False
-    wait = next(waits, None)
+    wait, extended = _next_wait(waits, exc, left)
     if wait is None or not is_retryable(exc):
       return False
     delay = server_delay if server_delay is not None else jittered_wait(wait)
+    delay = _charge_wait(waits, delay, extended)
     if left is not None and delay > left:
-      await session.log("quota exhausted")
+      await session.log("quota exhausted" if status == 429 else "no time left to retry")
       return False
     await _sleep_retry(
         session,
         delay,
-        until,
+        config.STOP_BEFORE_SEC if extended else until,
         f"model API error ({error_payload(exc)[:240]})",
     )
     return True
@@ -224,18 +278,18 @@ async def recover(
           StreamSilence,
       ),
   ):
-    wait = next(waits, None)
+    left = session.time_left()
+    wait, extended = _next_wait(waits, exc, left)
     if wait is None:
       return False
-    delay = jittered_wait(wait)
-    left = session.time_left()
+    delay = _charge_wait(waits, jittered_wait(wait), extended)
     if left is not None and delay > left:
-      await session.log("quota exhausted")
+      await session.log("no time left to retry")
       return False
     await _sleep_retry(
         session,
         delay,
-        until,
+        config.STOP_BEFORE_SEC if extended else until,
         f"model stream/connection ({type(exc).__name__}: {str(exc)[:160]})",
     )
     return True
@@ -273,7 +327,7 @@ async def complete_with_retries(
 ) -> Any:
   """Retry transient failures; never retry HTTP 400 or keep a partial turn."""
   history = messages if messages is not None else []
-  waits = iter(config.RETRY_WAITS)
+  waits = RetryWaits()
   while True:
     history_len = len(history)
     try:
@@ -420,8 +474,9 @@ async def agent(
     role: str = "agent",
     max_turns: int | None = None,
     last_turn_prompt: str = "",
+    raise_unavailable: bool = False,
 ) -> str:
-  nudges, empty_nudges, head, waits = 0, 0, "", iter(config.RETRY_WAITS)
+  nudges, empty_nudges, head, waits = 0, 0, "", RetryWaits()
   urgent_sent = False
   critical_sent = False
   tool_fail_streak = 0
@@ -526,10 +581,16 @@ async def agent(
           continue
         raise
       if await recover(session, messages, exc, waits, until):
+        turn -= 1  # a failed request does not use up a turn
         continue
       await session.log(f"{role}: model failed: {error_payload(exc)[:400]}")
+      if raise_unavailable and is_retryable(exc):
+        await log_stage_usage(session, role)
+        code = getattr(exc, "status_code", None)
+        reason = f"HTTP {code}" if code else type(exc).__name__
+        raise ModelUnavailable(role, reason, head if final else "") from exc
       raise
-    waits = iter(config.RETRY_WAITS)
+    waits = RetryWaits()
     stats = getattr(session, "stage_usage", None)
     if not isinstance(stats, dict):
       stats = {}
