@@ -49,7 +49,8 @@ def _write(path: Path, data: bytes | str) -> None:
 
 def _valid_ifc() -> str:
   return (
-      "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\n"
+      "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n"
+      "FILE_NAME('m','',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\n"
       "DATA;\n#1=IFCPROJECT('guid',$,'site',$,$,$,$,$,$);\nENDSEC;\n"
       "END-ISO-10303-21;\n"
   )

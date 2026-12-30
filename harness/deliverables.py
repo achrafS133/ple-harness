@@ -19,6 +19,8 @@ import zipfile
 from typing import Any
 from xml.etree import ElementTree
 
+from harness import ifc_check
+
 DELIVERABLE_EXTS = (
     ".zip",
     ".xlsx",
@@ -554,26 +556,8 @@ def _ifc_syntax_issues(path: str, text: str) -> list[dict[str, str]]:
   return issues
 
 
-def _ifc_geometry_issues(path: str) -> list[dict[str, str]]:
-  try:
-    import ifcopenshell
-    import ifcopenshell.geom
-  except ImportError:
-    return []
-  try:
-    model = ifcopenshell.open(path)
-    settings = ifcopenshell.geom.settings()
-    built = 0
-    for product in model.by_type("IfcProduct"):
-      if not getattr(product, "Representation", None):
-        continue
-      ifcopenshell.geom.create_shape(settings, product)
-      built += 1
-    if built == 0 and model.by_type("IfcProduct"):
-      return [_issue(path, "IFC geometry produced no shapes", "add representations that ifcopenshell can mesh")]
-  except Exception as exc:
-    return [_issue(path, f"IFC parse/geometry failed ({exc})", "rewrite a valid IFC that ifcopenshell can open")]
-  return []
+def _ifc_geometry_issues(path: str, text: str) -> list[dict[str, str]]:
+  return [_issue(path, problem, fix) for problem, fix in ifc_check.ifc_issues(path, text)]
 
 
 def _check_ifc(path: str) -> list[dict[str, str]]:
@@ -582,8 +566,7 @@ def _check_ifc(path: str) -> list[dict[str, str]]:
   except OSError as exc:
     return [_issue(path, f"ifc unreadable ({exc})", "rewrite the IFC model")]
   issues = _ifc_syntax_issues(path, text)
-  issues.extend(_ifc_geometry_issues(path))
-  return issues
+  return issues or _ifc_geometry_issues(path, text)
 
 
 def _check_py(path: str) -> list[dict[str, str]]:
@@ -768,8 +751,15 @@ def repair_prompt(report: dict[str, Any]) -> str:
   return "\n".join(lines)
 
 
+def _embedded_ifc_check() -> str:
+  """Source of `ifc_check` plus its schema table, for the container checker."""
+  with open(ifc_check.__file__, "r", encoding="utf-8") as handle:
+    source = handle.read()
+  return f"{source}\n_IFC_SCHEMA_TEXT = {ifc_check._ifc_schema_text()!r}\n"
+
+
 # Self-contained checker executed inside the task container (no harness imports).
-CONTAINER_CHECK_SCRIPT = r'''
+CONTAINER_CHECK_SCRIPT = _embedded_ifc_check() + r'''
 import csv, hashlib, io, json, math, os, py_compile, re, sys, zipfile
 from xml.etree import ElementTree
 
@@ -918,25 +908,8 @@ def check_one(path):
         missing = sorted(set(re.findall(r"#(\d+)", scanned)) - set(defined), key=lambda item: int(item))
         if missing:
             issues.append(issue(path, "IFC undefined reference #%s" % missing[0], "define every referenced #id in the DATA section"))
-        try:
-            import ifcopenshell
-            import ifcopenshell.geom
-        except ImportError:
-            ifcopenshell = None
-        if ifcopenshell is not None:
-            try:
-                model = ifcopenshell.open(path)
-                settings = ifcopenshell.geom.settings()
-                built = 0
-                for product in model.by_type("IfcProduct"):
-                    if not getattr(product, "Representation", None):
-                        continue
-                    ifcopenshell.geom.create_shape(settings, product)
-                    built += 1
-                if built == 0 and model.by_type("IfcProduct"):
-                    issues.append(issue(path, "IFC geometry produced no shapes", "add representations that ifcopenshell can mesh"))
-            except Exception as exc:
-                issues.append(issue(path, "IFC parse/geometry failed (%s)" % exc, "rewrite a valid IFC that ifcopenshell can open"))
+        if not issues:
+            issues.extend(issue(path, problem, fix) for problem, fix in ifc_issues(path, text))
         return issues
     if ext == ".py":
         try:
