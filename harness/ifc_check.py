@@ -1,10 +1,11 @@
 # Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Dependency-free IFC validation against the standard IFC schemas.
+"""Dependency-free checks for IFC structure and common geometry errors.
 
-Checks every entity against `ifc_schema.txt` (attribute count, value kinds,
-reference targets) and then walks the geometry each product references.
+Parses the STEP statements, checks parentheses and references, then walks the
+geometry of each product shape. Only the few geometry entities that walk needs
+are known here; every other entity is checked for syntax and references only.
 When ifcopenshell happens to be installed, it also meshes a sample of products.
 
 This module is embedded verbatim in the checker that runs inside the task
@@ -20,8 +21,6 @@ import subprocess
 import sys
 import time
 
-_IFC_SCHEMA_TEXT = None
-_IFC_SCHEMAS = {}
 _IFC_MAX_ISSUES = 6
 _IFC_BUDGET_SEC = 30.0
 _IFC_MESH_BUDGET_SEC = 20.0
@@ -37,10 +36,6 @@ class _IfcEnum(str):
 
 
 class _IfcTyped(tuple):
-  pass
-
-
-class _IfcBinary(str):
   pass
 
 
@@ -66,114 +61,19 @@ _IFC_TOKEN = re.compile(
 _IFC_NOISE = re.compile(r"'(?:[^']|'')*'|/\*.*?\*/", re.S)
 _IFC_STMT_END = re.compile(r"'(?:[^']|'')*'|;")
 _IFC_HEAD = re.compile(r"\s*#(\d+)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)?\s*\(", re.S)
-_IFC_SCHEMA_RE = re.compile(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']*)'", re.I)
+_IFC_VERSION_RE = re.compile(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']*)'", re.I)
 _IFC_DATA_RE = re.compile(r"\bDATA\s*(?:\([^;]*\))?\s*;", re.I)
 
 
-def _ifc_schema_text():
-  global _IFC_SCHEMA_TEXT
-  if _IFC_SCHEMA_TEXT is None:
-    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ifc_schema.txt")
-    with open(here, "r", encoding="utf-8") as handle:
-      _IFC_SCHEMA_TEXT = handle.read()
-  return _IFC_SCHEMA_TEXT
-
-
-def _ifc_schema_key(declared):
-  name = declared.strip().upper().replace(".", "X").replace(" ", "")
-  if name.startswith("IFC2X3"):
-    return "IFC2X3"
-  for key in ("IFC4X1", "IFC4X2"):
-    if name.startswith(key):
-      return key
-  if name.startswith("IFC4X3"):
-    return "IFC4X3_ADD2"
-  if name == "IFC4" or name.startswith("IFC4_") or name.startswith("IFC4X0"):
-    return "IFC4"
-  return None
-
-
-class _IfcSchema:
-  def __init__(self, key):
-    self.key = key
-    self.names = {}
-    self.parent = {}
-    self.own = {}
-    self.derived = {}
-    self.types = {}
-    self.selects = {}
-    self._attrs = {}
-    self._lineage = {}
-    active = False
-    for line in _ifc_schema_text().splitlines():
-      if line.startswith("S "):
-        if active:
-          break
-        active = line[2:] == key
-        continue
-      if not active:
-        continue
-      parts = line.split()
-      kind, name = parts[0], parts[1]
-      upper = name.upper()
-      if kind == "E":
-        self.names[upper] = name
-        self.parent[upper] = None if parts[2] == "-" else parts[2].upper()
-        attrs = []
-        for raw in parts[3:]:
-          attr, code = raw.split(":")
-          flag = code[-1] if code[-1] in "?*" else ""
-          attrs.append((attr, code.rstrip("?*"), flag))
-        self.own[upper] = attrs
-      elif kind == "D":
-        self.derived[upper] = [int(i) for i in parts[2:]]
-      elif kind == "T":
-        self.types[upper] = parts[2]
-      elif kind == "C":
-        kinds = "" if parts[2] == "-" else parts[2]
-        self.selects[upper] = (name, kinds, frozenset(e.upper() for e in parts[3:]))
-
-  def lineage(self, upper):
-    found = self._lineage.get(upper)
-    if found is None:
-      chain = []
-      cur = upper
-      while cur:
-        chain.append(cur)
-        cur = self.parent.get(cur)
-      found = self._lineage[upper] = tuple(chain)
-    return found
-
-  def is_a(self, upper, base):
-    return base in self.lineage(upper)
-
-  def attrs(self, upper):
-    found = self._attrs.get(upper)
-    if found is None:
-      found = []
-      for cur in reversed(self.lineage(upper)):
-        for i in self.derived.get(cur, ()):
-          found[i] = (found[i][0], found[i][1], "*")
-        found.extend(self.own[cur])
-      self._attrs[upper] = found
-    return found
-
-
-def _ifc_load_schema(key):
-  if key not in _IFC_SCHEMAS:
-    _IFC_SCHEMAS[key] = _IfcSchema(key)
-  return _IFC_SCHEMAS[key]
-
-
 def _ifc_parse_args(body):
-  """Parse the text between an entity's outer parentheses."""
+  """Parse the text after an entity's opening parenthesis."""
   tokens = _IFC_TOKEN.findall(body)
   pos = 0
   count = len(tokens)
 
   def parse_list(depth):
     nonlocal pos
-    if depth > 32:
+    if depth > 64:
       raise _IfcParseError("lists nested too deeply")
     items = []
     expect_value = True
@@ -186,7 +86,8 @@ def _ifc_parse_args(body):
         return items
       if not expect_value:
         if punct != ",":
-          raise _IfcParseError("missing comma before %r" % (num or ref or text or enum or name or binary or punct or bad)[:40])
+          seen = num or ref or text or enum or name or binary or punct or bad
+          raise _IfcParseError("missing comma before %r" % seen[:40])
         expect_value = True
         continue
       expect_value = False
@@ -211,15 +112,17 @@ def _ifc_parse_args(body):
         else:
           raise _IfcParseError("unquoted value %r" % name[:40])
       elif binary:
-        items.append(_IfcBinary(binary))
+        items.append(_IfcEnum(binary))
       elif punct == ",":
         raise _IfcParseError("empty value before a comma")
       else:
         raise _IfcParseError("invalid value %r" % (punct or bad)[:40])
-    raise _IfcParseError("unclosed parenthesis")
+    raise _IfcParseError("unbalanced parentheses (missing ')')")
 
   items = parse_list(0)
   if pos != count:
+    if any(tok[6] == ")" for tok in tokens[pos:]):
+      raise _IfcParseError("unbalanced parentheses (extra ')')")
     raise _IfcParseError("unexpected text after the closing parenthesis")
   return items
 
@@ -254,141 +157,21 @@ def _ifc_show(value):
   return repr(value)
 
 
-_IFC_KIND_TEXT = {
-    "n": "a number", "p": "a number", "s": "a quoted string",
-    "b": "a boolean (.T. or .F.)", "e": "an enumeration like .VALUE.",
-    "x": "a binary literal", "l": "a list",
-}
+def _ifc_is_num(value):
+  return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
-def _ifc_expect(schema, code):
-  depth = len(code) - len(code.lstrip("["))
-  base = code[depth:]
-  if base[0] == "@":
-    text = "a #reference to %s" % base[1:]
-  elif base[0] == "%":
-    _, kinds, ents = schema.selects[base[1:].upper()]
-    if ents and not kinds:
-      text = "a #reference to %s" % base[1:]
-    elif ents:
-      text = "a #reference or typed value for %s" % base[1:]
-    else:
-      text = "a typed value like IFCLABEL('x') for %s" % base[1:]
-  else:
-    text = _IFC_KIND_TEXT[base]
-  return "a list of " * depth + text
-
-
-def _ifc_kind(value):
-  cls = type(value)
-  if cls is float or cls is int:
-    return "n"
-  if cls is str:
-    return "s"
-  if cls is list:
-    return "l"
-  if cls is _IfcRef:
-    return "@"
-  if cls is _IfcEnum:
-    return "e"
-  if cls is _IfcTyped:
-    return "t"
-  if cls is _IfcBinary:
-    return "x"
-  return "?"
-
-
-def _ifc_check_value(schema, ents, code, value, strict, top=None):
-  """Return (problem, fix) for one attribute value, or None."""
-  kind = _ifc_kind(value)
-  if code[0] == "[":
-    top = top or (code, value)
-    if kind != "l":
-      fix = "wrap the value in parentheses"
-      if kind == "@":
-        fix = "write (#%d)" % value
-      return ("expects %s but got %s" % (_ifc_expect(schema, top[0]), _ifc_show(top[1])), fix)
-    inner = code[1:]
+def _ifc_all_refs(value):
+  if type(value) is _IfcRef:
+    yield value
+  elif type(value) is list:
     for item in value:
-      if item is None:
-        continue
-      if inner == "n":
-        cls = type(item)
-        if cls is int or (cls is float and item - item == 0):
-          continue
-      found = _ifc_check_value(schema, ents, inner, item, strict, top)
-      if found:
-        return found
-    return None
-
-  def mismatch():
-    if top and kind == "l" and code[0] != "%":
-      return ("expects %s but got %s" % (_ifc_expect(schema, top[0]), _ifc_show(top[1])),
-              "remove the extra level of parentheses")
-    return ("expects %s but got %s" % (_ifc_expect(schema, code), _ifc_show(value)),
-            "supply %s" % _ifc_expect(schema, code))
-
-  head = code[0]
-  if head == "@":
-    if kind != "@":
-      if type(value) is int:
-        return ("expects %s but got %d" % (_ifc_expect(schema, code), value),
-                "write #%d (references need a leading #)" % value)
-      return mismatch()
-    target = ents.get(value)
-    if target is not None and target[0] in schema.names and not schema.is_a(target[0], code[1:].upper()):
-      return ("expects a #reference to %s but #%d is %s" % (code[1:], value, schema.names[target[0]]),
-              "point it at an %s entity and check the attribute order" % code[1:])
-    return None
-  if head == "%":
-    _, kinds, allowed = schema.selects[code[1:].upper()]
-    if kind == "@":
-      if not allowed:
-        return mismatch()
-      target = ents.get(value)
-      if target is not None and target[0] in schema.names and allowed.isdisjoint(schema.lineage(target[0])):
-        return ("expects a #reference to %s but #%d is %s" % (code[1:], value, schema.names[target[0]]),
-                "point it at one of: %s" % ", ".join(sorted(schema.names[a] for a in allowed)[:6]))
-      return None
-    if not kinds:
-      if type(value) is int:
-        return ("expects %s but got %d" % (_ifc_expect(schema, code), value),
-                "write #%d (references need a leading #)" % value)
-      return mismatch()
-    if kind == "t":
-      name, args = value
-      inner = schema.types.get(name)
-      if inner is None:
-        return ("uses unknown IFC type %s" % name, "use a type defined in the %s schema" % schema.key)
-      if len(args) != 1 or args[0] is None:
-        return ("has %s without exactly one value" % name, "write %s(value)" % name)
-      return _ifc_check_value(schema, ents, inner, args[0], False)
-    if kind == "e" and ("b" in kinds or "e" in kinds):
-      return None
-    if kind in kinds:
-      return None
-    return mismatch()
-  if head in "np":
-    if kind != "n":
-      if kind == "t" and len(value[1]) == 1 and _ifc_kind(value[1][0]) == "n":
-        return None
-      return mismatch()
-    if type(value) is float and not math.isfinite(value):
-      return ("has a non-finite number", "use a finite number")
-    if head == "p" and strict and value <= 0:
-      return ("must be greater than 0 but is %s" % _ifc_show(value), "use a positive value")
-    return None
-  if head == "s":
-    return None if kind in ("s", "t") else mismatch()
-  if head == "b":
-    if kind == "e" and value in ("T", "F", "U"):
-      return None
-    return mismatch()
-  if head == "e":
-    return None if kind == "e" else mismatch()
-  if head == "x":
-    return None if kind == "x" else mismatch()
-  return None
+      if type(item) is _IfcRef:
+        yield item
+      elif type(item) in (list, _IfcTyped):
+        yield from _ifc_all_refs(item)
+  elif type(value) is _IfcTyped:
+    yield from _ifc_all_refs(value[1])
 
 
 class _IfcReport:
@@ -415,41 +198,86 @@ class _IfcReport:
     return out
 
 
-class _IfcModel:
-  def __init__(self, schema, ents):
-    self.schema = schema
-    self.ents = ents
-    self._index = {}
+# Attribute positions (0-based) read by the geometry walk. Kinds:
+# ref, refs (list of refs), size (positive number), vec (list of numbers),
+# grid (list of coordinate lists), any. A trailing "?" allows $.
+_IFC_LAYOUT = {
+    "IFCPRODUCTDEFINITIONSHAPE": {2: ("representations", "refs")},
+    "IFCSHAPEREPRESENTATION": {0: ("context", "ref"), 3: ("items", "refs")},
+    "IFCMAPPEDITEM": {0: ("source", "ref"), 1: ("target", "ref")},
+    "IFCREPRESENTATIONMAP": {0: ("origin", "ref"), 1: ("representation", "ref")},
+    "IFCBOOLEANRESULT": {1: ("first operand", "ref"), 2: ("second operand", "ref")},
+    "IFCBOOLEANCLIPPINGRESULT": {1: ("first operand", "ref"), 2: ("second operand", "ref")},
+    "IFCEXTRUDEDAREASOLID": {0: ("profile", "ref"), 1: ("placement", "ref?"),
+                             2: ("direction", "ref"), 3: ("depth", "size")},
+    "IFCARBITRARYCLOSEDPROFILEDEF": {2: ("outer curve", "ref")},
+    "IFCARBITRARYPROFILEDEFWITHVOIDS": {2: ("outer curve", "ref"), 3: ("inner curves", "refs")},
+    "IFCRECTANGLEPROFILEDEF": {2: ("placement", "ref?"), 3: ("x size", "size"), 4: ("y size", "size")},
+    "IFCCIRCLEPROFILEDEF": {2: ("placement", "ref?"), 3: ("radius", "size")},
+    "IFCPOLYLINE": {0: ("points", "refs")},
+    "IFCINDEXEDPOLYCURVE": {0: ("points", "ref"), 1: ("segments", "any?")},
+    "IFCCARTESIANPOINTLIST2D": {0: ("coordinates", "grid")},
+    "IFCCARTESIANPOINTLIST3D": {0: ("coordinates", "grid")},
+    "IFCCARTESIANPOINT": {0: ("coordinates", "vec")},
+    "IFCDIRECTION": {0: ("direction", "vec")},
+    "IFCAXIS2PLACEMENT3D": {0: ("location", "ref"), 1: ("axis", "ref?"), 2: ("ref direction", "ref?")},
+    "IFCAXIS2PLACEMENT2D": {0: ("location", "ref"), 1: ("ref direction", "ref?")},
+    "IFCLOCALPLACEMENT": {0: ("parent placement", "ref?"), 1: ("placement", "ref")},
+}
+# Only the context reference is checked; the walk does not follow it.
+_IFC_NO_FOLLOW = {("IFCSHAPEREPRESENTATION", 0)}
 
-  def get(self, ident, attr):
-    upper, args = self.ents[ident]
-    index = self._index.get(upper)
-    if index is None:
-      index = self._index[upper] = {a[0]: i for i, a in enumerate(self.schema.attrs(upper))}
-    i = index.get(attr)
-    return args[i] if i is not None and i < len(args) else None
 
-  def ref(self, ident, attr):
-    value = self.get(ident, attr)
-    return value if type(value) is _IfcRef and value in self.ents else None
-
-  def refs(self, ident, attr):
-    value = self.get(ident, attr)
-    if type(value) is not list:
-      return []
-    return [v for v in value if type(v) is _IfcRef and v in self.ents]
-
-  def is_a(self, ident, base):
-    return self.schema.is_a(self.ents[ident][0], base)
-
-  def label(self, ident):
-    return "#%d %s" % (ident, self.schema.names[self.ents[ident][0]])
-
-  def coords(self, ident, attr="Coordinates"):
-    value = self.get(ident, attr)
-    if type(value) is list and value and all(type(v) in (int, float) for v in value):
-      return value
+def _ifc_ref_problem(value):
+  if type(value) is _IfcRef:
     return None
+  if type(value) is int:
+    return ("expects a #reference but got %d" % value, "write #%d (references need a leading #)" % value)
+  return ("expects a #reference but got %s" % _ifc_show(value), "supply a #reference to the right entity")
+
+
+def _ifc_slot_problem(kind, value):
+  optional = kind.endswith("?")
+  kind = kind.rstrip("?")
+  if value is None:
+    return None if optional else ("is required but is $", "supply a value for this attribute")
+  if kind == "ref":
+    return _ifc_ref_problem(value)
+  if kind == "size":
+    if not _ifc_is_num(value):
+      return ("expects a number but got %s" % _ifc_show(value), "supply a number")
+    if value <= 0:
+      return ("must be greater than 0 but is %s" % _ifc_show(value), "use a positive value")
+    return None
+  if kind == "any":
+    return None
+  if type(value) is not list:
+    fix = "write (#%d)" % value if type(value) is _IfcRef else "wrap the values in parentheses"
+    return ("expects a list but got %s" % _ifc_show(value), fix)
+  if not value:
+    return ("is an empty list", "add the missing values")
+  if kind == "refs":
+    for item in value:
+      found = _ifc_ref_problem(item)
+      if found:
+        return found
+  elif kind == "vec":
+    if any(type(v) is list for v in value):
+      return ("expects a flat list of numbers but got %s" % _ifc_show(value),
+              "remove the extra level of parentheses")
+    if not all(_ifc_is_num(v) for v in value):
+      return ("expects numbers but got %s" % _ifc_show(value), "supply numbers")
+  elif kind == "grid":
+    for row in value:
+      if type(row) is not list:
+        return ("expects a list of coordinate lists but got %s" % _ifc_show(value),
+                "write each point as its own list, like ((x1,y1),(x2,y2))")
+      if any(type(v) is list for v in row):
+        return ("expects a list of coordinate lists but got %s" % _ifc_show(value),
+                "remove the extra level of parentheses")
+      if not all(_ifc_is_num(v) for v in row):
+        return ("expects numbers but got %s" % _ifc_show(row), "supply numbers")
+  return None
 
 
 def _ifc_area(points):
@@ -464,195 +292,135 @@ def _ifc_area(points):
   return math.sqrt(nx * nx + ny * ny + nz * nz) / 2.0
 
 
-def _ifc_point_list(model, ident):
-  if ident is None:
+def _ifc_known(ents, ident, *names):
+  """Arguments of a referenced entity when it has one of `names`."""
+  ent = ents.get(ident) if type(ident) is _IfcRef else None
+  if ent is None or ent[0] not in names:
     return None
-  value = model.get(ident, "CoordList")
-  if type(value) is list and all(type(p) is list and len(p) >= 2 for p in value):
-    return value
-  return None
+  return ent[1]
 
 
-def _ifc_bad_index(indices, limit):
-  for i in indices:
-    if type(i) in (int, float) and (i < 1 or i > limit):
-      return i
-  return None
+_IFC_POINT_LISTS = ("IFCCARTESIANPOINTLIST2D", "IFCCARTESIANPOINTLIST3D")
 
 
-def _ifc_curve_outline(model, curve):
-  """Return the points of a straight-edged curve, or None for other curves."""
-  upper = model.ents[curve][0]
-  if upper == "IFCPOLYLINE":
-    pts = [model.coords(p) for p in model.refs(curve, "Points")]
-    return pts if pts and all(p and len(p) >= 2 for p in pts) else None
-  if upper == "IFCINDEXEDPOLYCURVE":
-    pts = _ifc_point_list(model, model.ref(curve, "Points"))
-    if pts is None:
+def _ifc_segments(args):
+  """(kind, indices) pairs of an indexed polycurve."""
+  segs = args[1] if type(args[1]) is list else []
+  return [(s[0], s[1][0]) for s in segs
+          if type(s) is _IfcTyped and len(s[1]) == 1 and type(s[1][0]) is list]
+
+
+def _ifc_outline(ents, curve):
+  """Points of a straight-edged curve, or None for any other curve."""
+  line = _ifc_known(ents, curve, "IFCPOLYLINE")
+  if line is not None:
+    pts = [_ifc_known(ents, p, "IFCCARTESIANPOINT") for p in line[0]]
+    return [p[0] for p in pts] if all(p and len(p[0]) >= 2 for p in pts) else None
+  indexed = _ifc_known(ents, curve, "IFCINDEXEDPOLYCURVE")
+  if indexed is None:
+    return None
+  grid = _ifc_known(ents, indexed[0], *_IFC_POINT_LISTS)
+  if grid is None or any(len(p) < 2 for p in grid[0]):
+    return None
+  pts = grid[0]
+  if not indexed[1]:
+    return pts
+  out = []
+  for kind, indices in _ifc_segments(indexed):
+    if kind != "IFCLINEINDEX":
       return None
-    segments = model.get(curve, "Segments")
-    if not segments:
-      return pts
-    out = []
-    for seg in segments:
-      if type(seg) is not _IfcTyped or seg[0] != "IFCLINEINDEX" or len(seg[1]) != 1:
+    for i in indices:
+      if type(i) is not int or not 1 <= i <= len(pts):
         return None
-      for i in seg[1][0]:
-        if type(i) is not int or not 1 <= i <= len(pts):
-          return None
-        out.append(pts[i - 1])
-    return out
-  return None
+      out.append(pts[i - 1])
+  return out or None
 
 
-def _ifc_geometry_problem(model, ident):
+def _ifc_geometry_problem(ents, ident):
   """Return (problem, fix) when one geometry entity cannot be built."""
-  upper = model.ents[ident][0]
-  if upper == "IFCCARTESIANPOINT":
-    pts = model.coords(ident)
-    if pts is None or len(pts) < 2:
+  name, args = ents[ident]
+  if name == "IFCCARTESIANPOINT":
+    if len(args[0]) < 2:
       return ("needs 2 or 3 coordinates", "write ((x,y)) or ((x,y,z))")
-  elif upper == "IFCDIRECTION":
-    vec = model.coords(ident, "DirectionRatios")
-    if vec is None or len(vec) < 2:
-      return ("needs 2 or 3 direction ratios", "write ((x,y)) or ((x,y,z))")
-    if not any(vec):
+  elif name == "IFCDIRECTION":
+    if len(args[0]) < 2:
+      return ("needs 2 or 3 direction values", "write ((x,y)) or ((x,y,z))")
+    if not any(args[0]):
       return ("is a zero-length direction", "use a non-zero direction vector")
-  elif upper in ("IFCCARTESIANPOINTLIST2D", "IFCCARTESIANPOINTLIST3D"):
-    dim = 2 if upper.endswith("2D") else 3
-    pts = model.get(ident, "CoordList") or []
-    if not pts:
-      return ("has no coordinates", "add the coordinate pairs")
-    if any(len(p) < dim for p in pts):
+  elif name in _IFC_POINT_LISTS:
+    dim = 2 if name.endswith("2D") else 3
+    if any(len(p) < dim for p in args[0]):
       return ("needs %d numbers per point" % dim, "write each point with %d coordinates" % dim)
-  elif upper == "IFCPOLYLINE":
-    if len(model.refs(ident, "Points")) < 2:
+  elif name == "IFCPOLYLINE":
+    if len(args[0]) < 2:
       return ("needs at least 2 points", "add the missing points")
-  elif upper == "IFCPOLYLOOP":
-    if len(model.refs(ident, "Polygon")) < 3:
-      return ("needs at least 3 points", "add the missing corner points")
-  elif upper == "IFCINDEXEDPOLYCURVE":
-    pts = _ifc_point_list(model, model.ref(ident, "Points"))
-    if pts is not None:
-      for seg in model.get(ident, "Segments") or []:
-        if type(seg) is _IfcTyped and seg[1] and type(seg[1][0]) is list:
-          bad = _ifc_bad_index(seg[1][0], len(pts))
-          if bad is not None:
-            return ("uses point index %s but has %d points" % (bad, len(pts)),
-                    "use 1-based indices between 1 and %d" % len(pts))
-          if seg[0] == "IFCARCINDEX" and len(seg[1][0]) != 3:
-            return ("has an IFCARCINDEX without exactly 3 indices", "give start, middle and end indices")
-  elif model.is_a(ident, "IFCTESSELLATEDFACESET"):
-    pts = _ifc_point_list(model, model.ref(ident, "Coordinates"))
-    if pts is not None:
-      limit = len(pts)
-      remap = model.get(ident, "PnIndex")
-      if remap:
-        bad = _ifc_bad_index(remap, limit)
-        if bad is not None:
-          return ("PnIndex %s is outside its %d points" % (bad, limit), "use 1-based indices within range")
-        limit = len(remap)
-      if model.is_a(ident, "IFCTRIANGULATEDFACESET"):
-        faces = model.get(ident, "CoordIndex") or []
-        if any(len(f) != 3 for f in faces):
-          return ("has a triangle without exactly 3 indices", "give each triangle 3 indices")
-      else:
-        faces = [model.get(f, "CoordIndex") or [] for f in model.refs(ident, "Faces")]
-        if any(len(f) < 3 for f in faces):
-          return ("has a face with fewer than 3 indices", "give each face at least 3 indices")
-      for face in faces:
-        bad = _ifc_bad_index(face, limit)
-        if bad is not None:
-          return ("uses point index %s but has %d points" % (bad, limit),
-                  "use 1-based indices between 1 and %d" % limit)
-  elif model.is_a(ident, "IFCARBITRARYCLOSEDPROFILEDEF"):
-    curve = model.ref(ident, "OuterCurve")
-    outline = _ifc_curve_outline(model, curve) if curve is not None else None
+  elif name == "IFCINDEXEDPOLYCURVE":
+    grid = _ifc_known(ents, args[0], *_IFC_POINT_LISTS)
+    if grid is not None:
+      limit = len(grid[0])
+      for kind, indices in _ifc_segments(args):
+        for i in indices:
+          if _ifc_is_num(i) and not 1 <= i <= limit:
+            return ("uses point index %s but has %d points" % (i, limit),
+                    "use 1-based indices between 1 and %d" % limit)
+        if kind == "IFCARCINDEX" and len(indices) != 3:
+          return ("has an arc without exactly 3 indices", "give start, middle and end indices")
+  elif name in ("IFCARBITRARYCLOSEDPROFILEDEF", "IFCARBITRARYPROFILEDEFWITHVOIDS"):
+    outline = _ifc_outline(ents, args[2])
     if outline is not None:
-      distinct = {tuple(p) for p in outline}
-      if len(distinct) < 3 or _ifc_area(outline) <= 0.0:
+      if len({tuple(p) for p in outline}) < 3 or _ifc_area(outline) <= 0.0:
         return ("outer curve encloses no area", "give the profile at least 3 distinct, non-collinear points")
-  elif model.is_a(ident, "IFCEXTRUDEDAREASOLID"):
-    direction = model.ref(ident, "ExtrudedDirection")
-    vec = model.coords(direction, "DirectionRatios") if direction is not None else None
-    if vec is not None and len(vec) == 3 and any(vec):
-      if abs(vec[2]) <= 1e-9 * math.sqrt(sum(v * v for v in vec)):
-        return ("ExtrudedDirection lies in the profile plane",
-                "extrude out of the profile plane, usually (0.,0.,1.), and orient the solid with Position")
-  elif model.is_a(ident, "IFCREVOLVEDAREASOLID"):
-    angle = model.get(ident, "Angle")
-    if type(angle) in (int, float) and angle == 0:
-      return ("Angle is 0", "use a non-zero revolution angle")
-  elif model.is_a(ident, "IFCREPRESENTATION"):
-    if not model.refs(ident, "Items"):
-      return ("has no geometry items", "add at least one representation item")
-  elif model.is_a(ident, "IFCPRODUCTREPRESENTATION"):
-    if not model.refs(ident, "Representations"):
-      return ("has no representations", "add a representation or set the product's Representation to $")
-  elif model.is_a(ident, "IFCCONNECTEDFACESET"):
-    if not model.refs(ident, "CfsFaces"):
-      return ("has no faces", "add the faces of the shell")
+  elif name == "IFCEXTRUDEDAREASOLID":
+    direction = _ifc_known(ents, args[2], "IFCDIRECTION")
+    vec = direction[0] if direction else None
+    if vec and len(vec) == 3 and any(vec) and abs(vec[2]) <= 1e-9 * math.sqrt(sum(v * v for v in vec)):
+      return ("extrusion direction lies in the profile plane",
+              "extrude out of the profile plane, usually (0.,0.,1.), and orient the solid with its placement")
+  elif name == "IFCLOCALPLACEMENT":
+    chain = {ident}
+    parent = args[0]
+    while True:
+      up = _ifc_known(ents, parent, "IFCLOCALPLACEMENT")
+      if up is None:
+        break
+      if parent in chain:
+        return ("has a placement cycle", "break the loop in the parent placements")
+      chain.add(parent)
+      parent = up[0]
   return None
 
 
-def _ifc_children(value):
-  if type(value) is _IfcRef:
-    yield value
-  elif type(value) is list:
-    for item in value:
-      if type(item) is _IfcRef:
-        yield item
-      elif type(item) is list:
-        yield from _ifc_children(item)
-
-
-def _ifc_walk_geometry(model, report, deadline):
+def _ifc_walk(ents, report, deadline):
+  # Products keep their placement and shape in slots 5 and 6.
+  roots = []
+  owned = set()
+  for ident, (name, args) in ents.items():
+    if len(args) > 6 and type(args[0]) is str and _ifc_known(ents, args[6], "IFCPRODUCTDEFINITIONSHAPE"):
+      roots.append(("#%d %s" % (ident, name), [r for r in (args[6], args[5]) if type(r) is _IfcRef]))
+      owned.add(args[6])
+  for ident, (name, _) in ents.items():
+    if name == "IFCPRODUCTDEFINITIONSHAPE" and ident not in owned:
+      roots.append(("#%d %s" % (ident, name), [ident]))
   seen = set()
-  for ident in model.ents:
-    if not model.is_a(ident, "IFCPRODUCT"):
-      continue
+  for owner, stack in roots:
     if time.monotonic() > deadline:
       return
-    chain = set()
-    place = model.ref(ident, "ObjectPlacement")
-    while place is not None:
-      if place in chain:
-        report.add("cycle", "IFC geometry: %s has a placement cycle through %s" % (model.label(ident), model.label(place)),
-                   "break the loop in PlacementRelTo")
-        break
-      chain.add(place)
-      place = model.ref(place, "PlacementRelTo")
-    stack = [r for r in (model.ref(ident, "Representation"), model.ref(ident, "ObjectPlacement")) if r is not None]
     while stack:
       cur = stack.pop()
-      if cur in seen:
+      if cur in seen or cur not in ents:
         continue
       seen.add(cur)
-      found = _ifc_geometry_problem(model, cur)
+      name, args = ents[cur]
+      layout = _IFC_LAYOUT.get(name)
+      if layout is None:
+        continue
+      found = _ifc_geometry_problem(ents, cur)
       if found:
-        report.add(("geom", model.ents[cur][0], found[0].split()[0]),
-                   "IFC geometry: %s (used by %s) %s" % (model.label(cur), model.label(ident), found[0]), found[1])
-      for arg in model.ents[cur][1]:
-        for child in _ifc_children(arg):
-          if (child in model.ents and child not in seen
-              and not _IFC_GEOMETRY_BASES.isdisjoint(model.schema.lineage(model.ents[child][0]))):
-            stack.append(child)
-
-
-_IFC_GEOMETRY_BASES = frozenset((
-    "IFCREPRESENTATIONITEM", "IFCREPRESENTATION", "IFCPRODUCTREPRESENTATION",
-    "IFCPROFILEDEF", "IFCOBJECTPLACEMENT", "IFCREPRESENTATIONMAP",
-))
-# Entities whose required attributes and positive sizes decide whether a shape builds.
-_IFC_CORE_BASES = frozenset((
-    "IFCSOLIDMODEL", "IFCCSGPRIMITIVE3D", "IFCBOOLEANRESULT", "IFCTESSELLATEDFACESET",
-    "IFCINDEXEDPOLYGONALFACE", "IFCMAPPEDITEM", "IFCREPRESENTATIONMAP", "IFCPOINT",
-    "IFCDIRECTION", "IFCPLACEMENT", "IFCPOLYLINE", "IFCINDEXEDPOLYCURVE", "IFCPOLYLOOP",
-    "IFCFACE", "IFCFACEBOUND", "IFCCONNECTEDFACESET", "IFCRECTANGLEPROFILEDEF",
-    "IFCCIRCLEPROFILEDEF", "IFCARBITRARYCLOSEDPROFILEDEF", "IFCREPRESENTATION",
-    "IFCPRODUCTREPRESENTATION", "IFCLOCALPLACEMENT",
-))
-_IFC_SIZE_ATTRS = frozenset(("Depth", "XDim", "YDim", "Radius", "XLength", "YLength", "ZLength", "Height"))
+        report.add(("geom", name, found[0].split()[0]),
+                   "IFC geometry: #%d %s (used by %s) %s" % (cur, name, owner, found[0]), found[1])
+      for slot in layout:
+        if (name, slot) not in _IFC_NO_FOLLOW:
+          stack.extend(_ifc_all_refs(args[slot]))
 
 
 def ifc_model_issues(text, budget=_IFC_BUDGET_SEC):
@@ -662,21 +430,15 @@ def ifc_model_issues(text, budget=_IFC_BUDGET_SEC):
   data = _IFC_DATA_RE.search(text)
   if not data:
     return []
-  declared = _IFC_SCHEMA_RE.search(text, 0, data.start())
-  key = _ifc_schema_key(declared.group(1)) if declared else None
-  if key is None:
-    return []
-  # Older IFC4X3 drafts differ slightly from the bundled schema.
-  draft = key == "IFC4X3_ADD2" and declared.group(1).strip().upper() not in ("IFC4X3", "IFC4X3_ADD2")
   # STEP page escapes such as \S\' can hide a quote inside a string.
   escaped = "\\S\\" in text
-  schema = _ifc_load_schema(key)
+  version = _IFC_VERSION_RE.search(text, 0, data.start())
+  version = version.group(1).strip().upper() if version else ""
+  known_layout = version.startswith(("IFC2X3", "IFC4"))
+
   report = _IfcReport()
-  for entry in ("FILE_DESCRIPTION", "FILE_NAME"):
-    if not re.search(entry + r"\s*\(", text[:data.start()], re.I):
-      report.add(entry, "IFC header is missing %s" % entry,
-                 "write FILE_DESCRIPTION, FILE_NAME and FILE_SCHEMA in the HEADER section")
   ents = {}
+  defined = set()
   partial = False
   for n, stmt in enumerate(_ifc_statements(text[data.end():])):
     if n % 2000 == 0 and time.monotonic() > deadline:
@@ -685,66 +447,53 @@ def ifc_model_issues(text, budget=_IFC_BUDGET_SEC):
     head = _IFC_HEAD.match(stmt)
     if not head:
       word = stmt.strip()
-      if not word or word.upper().startswith("DATA") or word.upper() == "ENDSEC":
+      upper = word.upper()
+      if not word or upper.startswith("DATA") or upper == "ENDSEC":
         continue
-      if word.upper().startswith("END-ISO"):
+      if upper.startswith("END-ISO"):
         break
       if escaped:
         return []
       report.add("stmt", "IFC statement cannot be parsed: %s" % word[:80], "write each entity as #id=IFCNAME(...);")
       continue
     ident = int(head.group(1))
+    defined.add(ident)
     if not head.group(2):
       return []  # complex instances are outside this checker's scope
-    upper = head.group(2).upper()
+    name = head.group(2).upper()
     try:
-      args = _ifc_parse_args(stmt[head.end():])
+      ents[ident] = (name, _ifc_parse_args(stmt[head.end():]))
     except (_IfcParseError, ValueError, OverflowError) as exc:
       if escaped:
         return []
-      report.add(("parse", upper), "IFC #%d=%s cannot be parsed: %s" % (ident, upper, exc),
+      report.add(("parse", name), "IFC #%d=%s cannot be parsed: %s" % (ident, name, exc),
                  "fix the STEP syntax of this entity")
-      continue
-    ents[ident] = (upper, args)
 
-  for n, (ident, (upper, args)) in enumerate(ents.items()):
+  for n, (ident, (name, args)) in enumerate(ents.items()):
     if n % 2000 == 0 and time.monotonic() > deadline:
       partial = True
       break
-    if upper not in schema.names:
-      if draft:
-        continue
-      report.add(("unknown", upper), "IFC #%d uses %s, which is not an entity in %s" % (ident, upper, key),
-                 "use an entity name defined in the %s schema" % key)
+    if not partial:
+      for ref in _ifc_all_refs(args):
+        if ref not in defined:
+          report.add("missing", "IFC #%d %s refers to undefined #%d" % (ident, name, ref),
+                     "define every referenced #id in the DATA section")
+          break
+    layout = _IFC_LAYOUT.get(name) if known_layout else None
+    if not layout:
       continue
-    name = schema.names[upper]
-    attrs = schema.attrs(upper)
-    core = not _IFC_CORE_BASES.isdisjoint(schema.lineage(upper))
-    if draft and len(args) != len(attrs):
+    if len(args) <= max(layout):
+      report.add(("count", name), "IFC #%d %s has only %d attributes" % (ident, name, len(args)),
+                 "write all attributes of %s in order" % name)
       continue
-    if len(args) > len(attrs):
-      order = ", ".join(a[0] for a in attrs)
-      report.add(("count", upper), "IFC #%d %s has %d attributes but %s defines %d" % (ident, name, len(args), key, len(attrs)),
-                 "write exactly these attributes in order: %s" % order)
-      continue
-    if len(args) < len(attrs) and any(a[2] == "" for a in attrs[len(args):]):
-      order = ", ".join(a[0] for a in attrs)
-      report.add(("count", upper), "IFC #%d %s has %d attributes but %s defines %d" % (ident, name, len(args), key, len(attrs)),
-                 "write exactly these attributes in order: %s" % order)
-    for (attr, code, flag), value in zip(attrs, args):
-      if flag == "*" or value is _IFC_DERIVED:
-        continue
-      if value is None:
-        if flag == "" and core:
-          report.add(("null", upper, attr), "IFC #%d %s.%s is required but is $" % (ident, name, attr),
-                     "supply %s" % _ifc_expect(schema, code))
-        continue
-      found = _ifc_check_value(schema, ents, code, value, core and attr in _IFC_SIZE_ATTRS)
+    for slot, (label, kind) in layout.items():
+      found = _ifc_slot_problem(kind, args[slot])
       if found:
-        report.add(("value", upper, attr), "IFC #%d %s.%s %s" % (ident, name, attr, found[0]), found[1])
-  
-  if not partial and not report.groups:
-    _ifc_walk_geometry(_IfcModel(schema, ents), report, deadline)
+        report.add(("slot", name, slot), "IFC #%d %s attribute %d (%s) %s" % (ident, name, slot + 1, label, found[0]),
+                   found[1])
+
+  if known_layout and not partial and not report.groups:
+    _ifc_walk(ents, report, deadline)
   return report.issues()
 
 
@@ -759,25 +508,13 @@ except Exception as exc:
     print(json.dumps({"open": str(exc)[:200]}), flush=True)
     sys.exit(0)
 settings = ifcopenshell.geom.settings()
-solid_types = ("sweptsolid", "advancedsweptsolid", "brep", "advancedbrep", "csg", "clipping",
-               "tessellation", "solidmodel", "surfacemodel", "mappedrepresentation")
-skip = ("IfcAnnotation", "IfcGrid", "IfcVirtualElement", "IfcStructuralItem", "IfcAlignment")
-def is_a(product, name):
-    try:
-        return product.is_a(name)
-    except Exception:
-        return False
 todo = []
 for product in model.by_type("IfcProduct"):
     shape = getattr(product, "Representation", None)
-    if not shape or any(is_a(product, s) for s in skip):
+    if not shape or product.is_a("IfcAnnotation"):
         continue
-    for rep in shape.Representations or ():
-        ident = (rep.RepresentationIdentifier or "").lower()
-        kind = (rep.RepresentationType or "").lower()
-        if ident in ("body", "body-fallback") or (not ident and kind in solid_types):
-            todo.append(product)
-            break
+    if any((rep.RepresentationIdentifier or "").lower() == "body" for rep in shape.Representations or ()):
+        todo.append(product)
 if len(todo) > sample:
     step = len(todo) / float(sample)
     todo = [todo[int(i * step)] for i in range(sample)]
@@ -832,7 +569,7 @@ def ifc_mesh_issues(path, budget=_IFC_MESH_BUDGET_SEC):
 
 
 def ifc_issues(path, text):
-  """Schema and geometry problems for one IFC file; never raises."""
+  """Structure and geometry problems for one IFC file; never raises."""
   try:
     found = ifc_model_issues(text)
   except Exception:

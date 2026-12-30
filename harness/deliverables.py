@@ -752,10 +752,9 @@ def repair_prompt(report: dict[str, Any]) -> str:
 
 
 def _embedded_ifc_check() -> str:
-  """Source of `ifc_check` plus its schema table, for the container checker."""
+  """Source of `ifc_check`, for the container checker."""
   with open(ifc_check.__file__, "r", encoding="utf-8") as handle:
-    source = handle.read()
-  return f"{source}\n_IFC_SCHEMA_TEXT = {ifc_check._ifc_schema_text()!r}\n"
+    return handle.read() + "\n"
 
 
 # Self-contained checker executed inside the task container (no harness imports).
