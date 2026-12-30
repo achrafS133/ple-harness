@@ -261,6 +261,56 @@ async def _load_manifest_items(session: taskbridge.Session) -> list[dict]:
   return loaded
 
 
+def draft_nudge_turn(budget: int) -> int:
+  """Worker turns allowed before the draft check; 0 disables it."""
+  if budget <= 0:
+    return 0
+  return max(1, round(budget * config.DRAFT_NUDGE_SHARE))
+
+
+async def _draft_nudge(
+    session: taskbridge.Session,
+    paths: list[str],
+    baselines: dict[str, str],
+    preexisting: set[str],
+    turns: int,
+) -> str:
+  """Return a nudge when no deliverable has been written or changed yet."""
+  targets = [deliverables.resolve_path(session.workdir, path) for path in paths]
+  for item in await _load_manifest_items(session):
+    if item["path"] not in targets:
+      targets.append(item["path"])
+  targets = [path for path in targets if not _is_work_path(path)]
+  try:
+    if targets:
+      now = await _sha256sum_paths(session, targets)
+      changed = [
+          path for path in targets
+          if path in now and now[path] != baselines.get(path)
+      ]
+    else:
+      # No known paths: any new or changed file outside `_work` counts.
+      files = await _task_files(session, session.workdir)
+      now = await _sha256sum_paths(session, [p for p in files if p in baselines])
+      changed = [
+          path for path in files
+          if path not in preexisting
+          or (path in now and now[path] != baselines.get(path))
+      ]
+  except taskbridge.TaskError as exc:
+    await session.log(f"worker: draft check skipped ({exc})")
+    return ""
+  if changed:
+    await session.log(
+        f"worker: draft check after {turns} turns: {len(changed)} file(s) written"
+    )
+    return ""
+  await session.log(
+      f"worker: no deliverable written after {turns} turns; nudging to write now"
+  )
+  return prompts.draft_nudge_user(targets, turns)
+
+
 async def _run_gate(session: taskbridge.Session) -> dict:
   manifest_path = deliverables.deliverables_manifest_path(session.workdir)
   script_path = posixpath.join(session.workdir, "_work", "check_deliverables.py")
@@ -672,6 +722,13 @@ async def solve(session: taskbridge.Session) -> str:
           " created; append after each script run)."
       ),
   )
+  nudge_turn = draft_nudge_turn(config.WORKER_TURN_BUDGET)
+
+  async def draft_check() -> str:
+    return await _draft_nudge(
+        session, draft_paths, modify_baselines, preexisting, nudge_turn
+    )
+
   summary = await agent(
       session,
       work,
@@ -680,6 +737,7 @@ async def solve(session: taskbridge.Session) -> str:
       executor,
       final=True,
       role="worker",
+      checkpoint=(nudge_turn, draft_check) if nudge_turn else None,
   )
 
   if time_for(until(config.CHECK_SHARE / 2)) and not stop_now():

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import openai
 import taskbridge
@@ -24,6 +24,7 @@ from harness.stream import (
     jittered_wait,
     read_stream,
     retry_delay_seconds,
+    status_code,
 )
 from harness.tools import ToolExecutor
 
@@ -169,16 +170,34 @@ def _call_timeout(left: float | None, until: float, wrap_up: bool) -> float | No
   return max(1.0, min(usable, left - until if left > until else usable))
 
 
+def _retry_row(session: taskbridge.Session, role: str) -> dict[str, float]:
+  rows = getattr(session, "stage_retries", None)
+  if not isinstance(rows, dict):
+    rows = {}
+    setattr(session, "stage_retries", rows)
+  return rows.setdefault(role, {"retries": 0, "waited": 0.0})
+
+
 async def _sleep_retry(
     session: taskbridge.Session,
     wait: float,
     until: float,
     reason: str,
+    exc: BaseException | None = None,
+    role: str = "agent",
 ) -> None:
   left = session.time_left()
   if left is not None and left > until:
     wait = min(wait, max(1.0, left - until))
-  await session.log(f"{reason}; retry in {wait:.0f} s")
+  row = _retry_row(session, role)
+  row["retries"] += 1
+  row["waited"] += wait
+  code = status_code(exc) if exc is not None else None
+  label = f"HTTP {code}" if code else type(exc).__name__
+  await session.log(
+      f"{role}: retry {row['retries']} after {label}, delay={wait:.1f}s,"
+      f" stage_waited={row['waited']:.1f}s | {reason}"
+  )
   await asyncio.sleep(wait)
 
 
@@ -240,6 +259,7 @@ async def recover(
     exc: BaseException,
     waits: iter,
     until: float,
+    role: str = "agent",
 ) -> bool:
   """Retry after transient failures; shorten context on overflow."""
   if isinstance(exc, openai.APIError):
@@ -267,6 +287,8 @@ async def recover(
         delay,
         config.STOP_BEFORE_SEC if extended else until,
         f"model API error ({error_payload(exc)[:240]})",
+        exc,
+        role,
     )
     return True
   if isinstance(
@@ -291,6 +313,8 @@ async def recover(
         delay,
         config.STOP_BEFORE_SEC if extended else until,
         f"model stream/connection ({type(exc).__name__}: {str(exc)[:160]})",
+        exc,
+        role,
     )
     return True
   return False
@@ -475,6 +499,39 @@ async def agent(
     max_turns: int | None = None,
     last_turn_prompt: str = "",
     raise_unavailable: bool = False,
+    checkpoint: tuple[int, Callable[[], Awaitable[str]]] | None = None,
+) -> str:
+  """Run one stage and log the time it spent waiting to retry.
+
+  `checkpoint` is (turns, check): once that many turns are done, `check` runs
+  one time and any text it returns is added as a user message.
+  """
+  row = _retry_row(session, role)
+  row["retries"], row["waited"] = 0, 0.0
+  try:
+    return await _agent_loop(
+        session, messages, tools, until, executor, final, role, max_turns,
+        last_turn_prompt, raise_unavailable, checkpoint,
+    )
+  finally:
+    await session.log(
+        f"stage {role} retries: count={row['retries']}"
+        f" waited={row['waited']:.1f}s"
+    )
+
+
+async def _agent_loop(
+    session: taskbridge.Session,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    until: float,
+    executor: ToolExecutor,
+    final: bool,
+    role: str,
+    max_turns: int | None,
+    last_turn_prompt: str,
+    raise_unavailable: bool,
+    checkpoint: tuple[int, Callable[[], Awaitable[str]]] | None,
 ) -> str:
   nudges, empty_nudges, head, waits = 0, 0, "", RetryWaits()
   urgent_sent = False
@@ -529,6 +586,11 @@ async def agent(
       urgent_sent = True
     wrap_up = left is not None and left < until
     last_allowed = max_turns is not None and turn >= max_turns
+    if checkpoint and turn > checkpoint[0] and not wrap_up and not last_allowed:
+      check, checkpoint = checkpoint[1], None
+      note = await check()
+      if note:
+        messages.append({"role": "user", "content": note})
     if last_allowed and last_turn_prompt and (
         not messages or messages[-1].get("content") != last_turn_prompt
     ):
@@ -558,7 +620,11 @@ async def agent(
       wait = next(waits, None)
       if wait is not None and left is not None and left > until + 30:
         await session.log(f"{role}: model timeout ({timeout:.0f}s), retry")
-        await asyncio.sleep(jittered_wait(min(wait, max(1.0, left - until))))
+        pause = jittered_wait(min(wait, max(1.0, left - until)))
+        row = _retry_row(session, role)
+        row["retries"] += 1
+        row["waited"] += pause
+        await asyncio.sleep(pause)
         continue
       if left is not None and left < until + 60:
         messages.append(dict(config.WRAP_UP))
@@ -580,7 +646,7 @@ async def agent(
         if config.CONTEXT_FULL.search(str(exc)) and await shorten(session, messages):
           continue
         raise
-      if await recover(session, messages, exc, waits, until):
+      if await recover(session, messages, exc, waits, until, role):
         turn -= 1  # a failed request does not use up a turn
         continue
       await session.log(f"{role}: model failed: {error_payload(exc)[:400]}")

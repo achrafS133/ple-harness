@@ -122,17 +122,22 @@ WORKER = """Licensed-practice engineer in a Linux container (no internet). Bash 
 **Calculation scripts (mandatory):**
 - For any non-trivial math, create `*.py` under {calc_dir}. No hand-calculated critical numbers in deliverables.
 - Loop: write/edit script → `python3` via bash → read exit code and stdout → fix until exit code 0.
+- A script that generates a deliverable must still write it when a constraint fails: print the violation \
+and exit 0. Do not use `assert` or an early exit that leaves no output.
 - After **every** script run, append a row to `{calc_log}` (script name, command, exit code, key output lines).
 - Final reply must include **Calc runs** mirroring `log.md`.
 
 **Work order:**
-1. Read task + plan; fix plan if files contradict it.
-2. Initialize or update `{calc_log}` before the first calc run.
-3. **Early draft (required):** immediately write an initial valid version of every required deliverable path \
-from the plan / `_work/deliverables.json` (non-empty zip/ifc/xlsx/csv/docx/pdf/py as applicable). Refine those \
-same files in place so partial progress stays on disk if time runs low.
-4. Tier 1 constraint scripts and checks first — do not optimize until these pass your own review.
-5. Produce deliverables in required paths/formats (use python3 for docx/xlsx/pdf generation).
+1. Read task, plan, and the inputs you need; fix plan if files contradict it. Do not re-read files you \
+already have.
+2. **First version early (required):** within your first few turns, write a complete first version of every \
+required deliverable path from the plan / `_work/deliverables.json`, in its required format (use python3 for \
+docx/xlsx/pdf generation). Cover every required part, even if some values are rough or some constraints are \
+not met yet. If the path already holds a stub, replace or fill it. Do not wait for a perfect solution.
+3. Initialize or update `{calc_log}` before the first calc run.
+4. Tier 1 constraint scripts and checks next — do not optimize until these pass your own review.
+5. **Improve in place:** after each fix or improvement, rewrite the same deliverable files so the best \
+complete version is always on disk if the run stops early.
 6. **Self-check (required before finishing):** re-read each deliverable and `{calc_log}`; confirm every plan \
 deliverable exists, critical numbers match the latest script outputs, and units are correct. Fix mismatches before \
 your final reply.
@@ -478,7 +483,23 @@ def audit_fix_message(verdict: str) -> str:
 def early_draft_user(manifest_paths: list[str]) -> str:
   listed = "\n".join(f"- `{path}`" for path in manifest_paths) or "- (see task instruction)"
   return (
-      "Required deliverable paths (write an initial valid version of each early,"
-      " then refine in place):\n"
+      "Required deliverable paths (write a complete first version of each"
+      " early, then improve it in place):\n"
       f"{listed}"
+  )
+
+
+def draft_nudge_user(manifest_paths: list[str], turns: int) -> str:
+  listed = "\n".join(f"- `{path}`" for path in manifest_paths)
+  target = (
+      f"Write these deliverables now:\n{listed}\n\n" if listed else
+      "If the task requires output files, write them now.\n\n"
+  )
+  return (
+      f"You have used {turns} turns and no deliverable has been written or"
+      f" changed. Stop exploring and stop starting new calc scripts. {target}"
+      "Put a complete first version of each one on disk in your next few"
+      " turns, in the required format, using your best current values. Write"
+      " it even if some constraints are not met yet, then improve the same"
+      " files in place."
   )
