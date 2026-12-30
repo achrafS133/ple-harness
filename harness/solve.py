@@ -16,7 +16,8 @@ from harness import config
 from harness import constraints
 from harness import deliverables
 from harness import prompts
-from harness.agent import agent, conversation_system, past_stop
+from harness.agent import ModelUnavailable, conversation_system, past_stop
+from harness.agent import agent as run_agent
 from harness.mcp import MCPBridge
 from harness.tools import ToolExecutor, read_only_tools, verifier_tools, worker_tools
 
@@ -58,6 +59,46 @@ def _done_text(session: taskbridge.Session, *candidates: str) -> str:
     if text:
       return text
   return session.final_message or "(stopped: time is up)"
+
+
+async def _outage_text(
+    session: taskbridge.Session,
+    outage: ModelUnavailable,
+    summary: str,
+    baselines: dict[str, str],
+    preexisting: set[str],
+) -> str:
+  """Final message built without the model after it became unavailable."""
+  produced: list[str] = []
+  try:
+    files = await _task_files(session, session.workdir)
+    known = [path for path in files if path in preexisting and path in baselines]
+    now = await _sha256sum_paths(session, known)
+    produced = [
+        path for path in files
+        if path not in preexisting
+        or (path in now and now[path] != baselines.get(path))
+    ]
+  except taskbridge.TaskError as exc:
+    await session.log(f"could not list produced files: {exc}")
+  parts = []
+  body = (summary or outage.partial or session.final_message or "").strip()
+  if body:
+    parts.append(body)
+  parts.append(
+      f"Work stopped early during the {outage.role} stage because the model"
+      f" stayed unavailable ({outage.reason}). Results may be incomplete."
+  )
+  if produced:
+    listed = "\n".join(f"- `{path}`" for path in produced[:50])
+    parts.append(f"**Files written or changed**\n{listed}")
+  else:
+    parts.append("No output files were written or changed.")
+  await session.log(
+      f"--- pipeline stopped early: model unavailable in {outage.role}"
+      f" ({outage.reason}); {len(produced)} file(s) produced ---"
+  )
+  return "\n\n".join(parts)
 
 
 async def _list_files(session: taskbridge.Session, root: str, exclude_work: bool) -> str:
@@ -351,14 +392,29 @@ async def solve(session: taskbridge.Session) -> str:
   def until(share: float) -> float:
     return 0 if total is None else total * share
 
+  outage: ModelUnavailable | None = None
+
+  async def agent(*args, **kwargs) -> str:
+    """Run one stage; once the model is unavailable, skip every later stage."""
+    nonlocal outage
+    if outage is not None:
+      return ""
+    try:
+      return await run_agent(*args, **kwargs, raise_unavailable=True)
+    except ModelUnavailable as exc:
+      outage = exc
+      return ""  # callers keep their last complete summary
+
   def time_for(wrap_up: float) -> bool:
+    if outage is not None:
+      return False
     left = session.time_left()
     if left is None:
       return True
     return left - wrap_up >= config.MIN_STEP_SEC and not past_stop(session)
 
   def stop_now() -> bool:
-    return past_stop(session)
+    return outage is not None or past_stop(session)
 
   task = session.instruction
   plan = ""
@@ -559,6 +615,8 @@ async def solve(session: taskbridge.Session) -> str:
   except taskbridge.TaskError as exc:
     await session.log(f"deliverable manifest update skipped: {exc}")
 
+  if outage is not None:
+    return await _outage_text(session, outage, "", modify_baselines, preexisting)
   if stop_now():
     return _done_text(session, plan)
 
@@ -886,7 +944,15 @@ async def solve(session: taskbridge.Session) -> str:
         final=True,
         role="summarizer",
     )
+    if outage is not None:
+      return await _outage_text(
+          session, outage, summary, modify_baselines, preexisting
+      )
     await session.log("--- pipeline complete ---")
     return _done_text(session, final, summary)
+  if outage is not None:
+    return await _outage_text(
+        session, outage, summary, modify_baselines, preexisting
+    )
   await session.log("--- pipeline complete (no summarizer; low time) ---")
   return _done_text(session, summary)

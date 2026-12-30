@@ -33,6 +33,10 @@ TOKEN_COMPACT_AT = int(os.environ.get("TOKEN_COMPACT_AT", "70000000"))
 TOKEN_CAP_TOTAL = int(os.environ.get("TOKEN_CAP_TOTAL", "100000000"))
 CACHE_BREAKPOINTS_MAX = 4
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# Total backoff allowed for one run of consecutive 5xx/overload errors. After
+# RETRY_WAITS runs out, the last wait repeats until this budget is spent.
+OVERLOAD_RETRY_SEC = float(os.environ.get("OVERLOAD_RETRY_SEC", "1800"))
+OVERLOAD_MIN_WAIT_SEC = 30.0
 STREAM = os.environ.get("STREAM", "1") != "0"
 # Abort a stream that transfers no bytes; keep this well under the 30-minute
 # egress-proxy idle cutoff while allowing multi-minute silent reasoning.

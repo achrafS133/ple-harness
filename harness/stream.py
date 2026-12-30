@@ -182,6 +182,25 @@ def is_retryable(exc: BaseException) -> bool:
   return code in (408, 409, 429) or code >= 500
 
 
+_OVERLOAD_RE = re.compile(
+    r"overload|high demand|over capacity|service unavailable|\bUNAVAILABLE\b"
+    r"|server_error|internal server error|\b50[0234]\b|\b529\b",
+    re.I,
+)
+
+
+def is_overloaded(exc: BaseException) -> bool:
+  """HTTP 5xx, or a mid-stream error that reports server trouble."""
+  code = status_code(exc)
+  if code is not None:
+    return code >= 500
+  if not is_retryable(exc):
+    return False
+  if isinstance(exc, StreamCut) and not str(exc).startswith("mid-stream error"):
+    return False
+  return bool(_OVERLOAD_RE.search(f"{exc} {getattr(exc, 'body', '') or ''}"))
+
+
 def _extra_fields(part: Any) -> dict[str, Any]:
   extra = getattr(part, "model_extra", None) or {}
   known = {

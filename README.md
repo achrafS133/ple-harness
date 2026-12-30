@@ -136,6 +136,7 @@ Set in `submission.yaml` under `env:` (optional overrides):
 |----------|---------|-------------|
 | `MAX_OUTPUT_TOKENS` | `32000` | Max completion tokens per model call |
 | `MAX_FIX_ROUNDS` | `2` | Completeness/quality fix rounds after Tier-1 clears |
+| `OVERLOAD_RETRY_SEC` | `1800` | Seconds of backoff allowed while the model keeps returning 5xx |
 | `REASONING_EFFORT` | `max` (Claude) | Reasoning level override |
 
 At runtime the competition injects `MODEL_NAME`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and related variables — see [models.md](https://github.com/google/physical-engineerings-last-exam/blob/main/docs/models.md) in the official repo.
