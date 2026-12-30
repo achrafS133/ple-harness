@@ -90,7 +90,7 @@ Each task connection runs the same pipeline in `harness/solve.py`:
 | 2 | **Planner** | Read-only exploration; plan deliverables, Tier-1 checks, and calc scripts. Parsed output paths are stored in `_work/deliverables.json`. |
 | 3 | **Worker** | Early-draft every required deliverable, then refine in place; run `python3`; append rows to `log.md`. |
 | 4 | **Self-check** | Re-read deliverables and log; align numbers with scripts and plan. |
-| 5 | **Deliverable gate** | Deterministic path/format checks (zip, xlsx/csv, ifc, docx/pdf, py). Missing or broken files trigger up to 2 completion-repair rounds. |
+| 5 | **Deliverable gate** | Deterministic path/format checks (zip, xlsx/csv, ifc, docx/pdf, py). IFC files are checked for balanced parentheses and valid `#` references, and common geometry (extrusions, profiles, point lists, polylines, directions) is walked for unbuildable shapes; if `ifcopenshell` is installed (optional), a sample of products is also meshed. Missing or broken files trigger up to 2 completion-repair rounds. |
 | 6 | **Blind auditor** | Fresh-context Tier-1 audit of sources + deliverables only; up to 2 targeted repair rounds. |
 | 7 | **Verifier** | Tiered review (constraints → completeness → quality); structured gap lines. |
 | 8 | **Numerical pass** | Units, rounding, and script vs deliverable consistency (`NUMERICAL GAPS`). |
@@ -124,6 +124,7 @@ harness/
   tools.py              Tool dispatch (container + MCP)
   mcp.py                MCP catalog / direct exposure
   config.py             Time budgets, retries, env tunables
+  ifc_check.py          Dependency-free IFC structure and geometry checks
 ```
 
 ---

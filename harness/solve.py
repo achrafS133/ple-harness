@@ -5,16 +5,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import posixpath
 import shlex
+import tempfile
 
 import taskbridge
 
 from harness import config
 from harness import constraints
 from harness import deliverables
+from harness import ifc_check
 from harness import prompts
 from harness.agent import ModelUnavailable, conversation_system, past_stop
 from harness.agent import agent as run_agent
@@ -295,7 +298,29 @@ async def _run_gate(session: taskbridge.Session) -> dict:
     report["status"] = "unknown"
   elif "status" not in report:
     report["status"] = "pass" if report.get("ok") else "fail"
+  if report.get("ok") and ifc_check.ifc_has_mesher():
+    await _mesh_ifc_deliverables(session, report)
   return report
+
+
+async def _mesh_ifc_deliverables(session: taskbridge.Session, report: dict) -> None:
+  """Mesh IFC deliverables here when ifcopenshell is installed in the harness."""
+  for path in report.get("checked") or []:
+    if not str(path).lower().endswith(".ifc"):
+      continue
+    try:
+      data = await session.read_file(path)
+    except taskbridge.TaskError:
+      continue
+    with tempfile.TemporaryDirectory() as tmp:
+      local = os.path.join(tmp, "model.ifc")
+      with open(local, "wb") as handle:
+        handle.write(data)
+      found = await asyncio.to_thread(ifc_check.ifc_mesh_issues, local)
+    for problem, fix in found:
+      report.setdefault("failures", []).append({"path": path, "problem": problem, "fix": fix})
+      report["ok"] = False
+      report["status"] = "fail"
 
 
 async def _run_constraint_check(

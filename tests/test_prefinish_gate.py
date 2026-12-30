@@ -43,7 +43,8 @@ def _write(path: Path, data: str) -> None:
 
 def _ifc(body: str) -> str:
   return (
-      "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\n"
+      "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n"
+      "FILE_NAME('m','',(''),(''),'','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\n"
       f"DATA;\n{body}\nENDSEC;\nEND-ISO-10303-21;\n"
   )
 
@@ -129,7 +130,7 @@ def test_ifc_detects_malformed_number_undefined_ref_and_duplicate_id(tmp_path: P
   quoted = tmp_path / "quoted.ifc"
   _write(
       quoted,
-      _ifc("#1=IFCPROJECT('guid',$,'see #9 and 8.0.',$,$,$,$,$,$);\n/* #8= and 8.0. */\n#2=IFCSITE('guid',$,'pad',$,$,#1,$,$,$);"),
+      _ifc("#1=IFCPROJECT('guid',$,'see #9 and 8.0.',$,$,$,$,$,$);\n/* #8= and 8.0. */\n#2=IFCSITE('guid',$,'pad',$,$,$,$,$,$);"),
   )
   quoted_report = evaluate_manifest({"deliverables": [{"path": str(quoted)}]})
   assert quoted_report["ok"] is True, quoted_report
