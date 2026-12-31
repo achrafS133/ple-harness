@@ -154,6 +154,47 @@ def test_mesh_with_ifcopenshell(tmp_path: Path):
   assert "#25 IfcWall" in ifc_check.ifc_mesh_issues(str(path))[0][0]
 
 
+def _building_ifc(declared: float) -> str:
+  """One building: 75 x 55 footprint, two storeys, declared gross floor area."""
+  body = f"""
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCSIUNIT(*,.AREAUNIT.,$,.SQUARE_METRE.);
+#3=IFCUNITASSIGNMENT((#1,#2));
+#4=IFCCARTESIANPOINT((0.,0.,0.));
+#5=IFCDIRECTION((0.,0.,1.));
+#6=IFCAXIS2PLACEMENT3D(#4,#5,$);
+#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#6,$);
+#8=IFCGEOMETRICREPRESENTATIONSUBCONTEXT('Body','Model',*,*,*,*,#7,$,.MODEL_VIEW.,$);
+#9=IFCCARTESIANPOINTLIST2D(((0.,0.),(75.,0.),(75.,55.),(0.,55.),(0.,0.)));
+#10=IFCINDEXEDPOLYCURVE(#9,(IFCLINEINDEX((1,2,3,4,5))),$);
+#11=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#10);
+#12=IFCDIRECTION((0.,0.,1.));
+#13=IFCEXTRUDEDAREASOLID(#11,#6,#12,8.);
+#14=IFCSHAPEREPRESENTATION(#8,'Body','SweptSolid',(#13));
+#15=IFCPRODUCTDEFINITIONSHAPE($,$,(#14));
+#16=IFCBUILDING('bld',$,'Hall',$,$,$,#15,$,$,$,$,$);
+#17=IFCBUILDINGSTOREY('s1',$,'L1',$,$,$,$,$,$,0.);
+#18=IFCBUILDINGSTOREY('s2',$,'L2',$,$,$,$,$,$,4.);
+#19=IFCRELAGGREGATES('agg',$,$,$,#16,(#17,#18));
+#20=IFCPROPERTYSINGLEVALUE('GrossFloorAreaM2',$,IFCREAL({declared}),$);
+#21=IFCPROPERTYSET('pset',$,'Areas',$,(#20));
+#22=IFCRELDEFINESBYPROPERTIES('rel',$,$,$,(#16),#21);
+"""
+  return _ifc(body)
+
+
+def test_declared_floor_area_must_match_footprint_times_storeys():
+  # 75 x 55 = 4125 m2 per storey, two storeys, measured GFA = 8250 m2.
+  issues = ifc_check.ifc_model_issues(_building_ifc(9000.0))
+  assert len(issues) == 1
+  problem, fix = issues[0]
+  assert "Hall" in problem and "9000" in problem and "8250" in problem
+  assert "enlarge the footprint or the number of storeys" in fix
+  assert "declare the measured value" in fix
+  assert ifc_check.ifc_model_issues(_building_ifc(8250.0)) == []
+  assert ifc_check.ifc_model_issues(_building_ifc(8250.0 * 1.005)) == []
+
+
 def test_harness_side_mesh_fails_gate(monkeypatch):
   class _Session:
     workdir = "/w"

@@ -121,6 +121,8 @@ WORKER = """Licensed-practice engineer in a Linux container (no internet). Bash 
 
 **Calculation scripts (mandatory):**
 - For any non-trivial math, create `*.py` under {calc_dir}. No hand-calculated critical numbers in deliverables.
+- Every declared quantity in a deliverable must be computed from the geometry or data actually written, \
+never copied from the requirement.
 - Loop: write/edit script → `python3` via bash → read exit code and stdout → fix until exit code 0.
 - A script that generates a deliverable must still write it when a constraint fails: print the violation \
 and exit 0. Do not use `assert` or an early exit that leaves no output.

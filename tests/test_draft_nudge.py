@@ -154,6 +154,7 @@ def test_worker_prompt_asks_for_early_complete_version():
   text = prompts.worker_system("/app", "", "task")
   assert "complete first version of every" in text
   assert "Improve in place" in text
+  assert "never copied from the requirement" in text
   assert "complete first version" in prompts.early_draft_user(["/app/out.csv"])
 
 

@@ -6,7 +6,9 @@
 Parses the STEP statements, checks parentheses and references, then walks the
 geometry of each product shape. Only the few geometry entities that walk needs
 are known here; every other entity is checked for syntax and references only.
-When ifcopenshell happens to be installed, it also meshes a sample of products.
+A declared building floor area is also compared with the extruded footprint
+times the number of storeys. When ifcopenshell happens to be installed, it
+also meshes a sample of products.
 
 This module is embedded verbatim in the checker that runs inside the task
 container, so it uses only the standard library and keeps its names prefixed.
@@ -25,6 +27,12 @@ _IFC_MAX_ISSUES = 6
 _IFC_BUDGET_SEC = 30.0
 _IFC_MESH_BUDGET_SEC = 20.0
 _IFC_MESH_SAMPLE = 200
+_IFC_GFA_TOL = 0.01
+_IFC_SI_PREFIX = {
+    "EXA": 1e18, "PETA": 1e15, "TERA": 1e12, "GIGA": 1e9, "MEGA": 1e6,
+    "KILO": 1e3, "HECTO": 1e2, "DECA": 1e1, "DECI": 1e-1, "CENTI": 1e-2,
+    "MILLI": 1e-3, "MICRO": 1e-6, "NANO": 1e-9, "PICO": 1e-12,
+}
 
 
 class _IfcRef(int):
@@ -423,6 +431,171 @@ def _ifc_walk(ents, report, deadline):
           stack.extend(_ifc_all_refs(args[slot]))
 
 
+def _ifc_number(value):
+  """Numeric value of a bare number or a typed measure such as IFCREAL."""
+  if _ifc_is_num(value):
+    return float(value)
+  if type(value) is _IfcTyped and value[1]:
+    return _ifc_number(value[1][0])
+  return None
+
+
+def _ifc_fmt(value):
+  if abs(value - round(value)) < 1e-6:
+    return str(int(round(value)))
+  return "%.6g" % value
+
+
+def _ifc_length_scale(ents):
+  """Metres per model length unit, or None when no length unit is declared."""
+  for name, args in ents.values():
+    if name != "IFCSIUNIT" or len(args) < 4:
+      continue
+    if args[1] != "LENGTHUNIT" or args[3] != "METRE":
+      continue
+    prefix = args[2]
+    if prefix is None:
+      return 1.0
+    if type(prefix) is _IfcEnum and prefix in _IFC_SI_PREFIX:
+      return _IFC_SI_PREFIX[prefix]
+  return None
+
+
+def _ifc_declares_square_metres(ents, prop_name):
+  compact = prop_name.upper().replace("²", "2")
+  if "M2" in compact:
+    return True
+  for name, args in ents.values():
+    if name == "IFCSIUNIT" and len(args) >= 4 and args[1] == "AREAUNIT" and args[3] == "SQUARE_METRE":
+      return True
+  return False
+
+
+def _ifc_is_floor_area_name(label):
+  if type(label) is not str:
+    return False
+  upper = label.upper()
+  return "GROSSFLOORAREA" in upper or "GFA" in upper
+
+
+def _ifc_profile_area(ents, profile):
+  """Area of an extruded profile in model units, or None when it cannot be measured."""
+  rect = _ifc_known(ents, profile, "IFCRECTANGLEPROFILEDEF")
+  if rect is not None and len(rect) > 4 and _ifc_is_num(rect[3]) and _ifc_is_num(rect[4]):
+    area = float(rect[3]) * float(rect[4])
+    return area if area > 0.0 else None
+  circle = _ifc_known(ents, profile, "IFCCIRCLEPROFILEDEF")
+  if circle is not None and len(circle) > 3 and _ifc_is_num(circle[3]) and circle[3] > 0:
+    return math.pi * float(circle[3]) ** 2
+  arbitrary = _ifc_known(ents, profile, "IFCARBITRARYCLOSEDPROFILEDEF", "IFCARBITRARYPROFILEDEFWITHVOIDS")
+  if arbitrary is None or len(arbitrary) < 3:
+    return None
+  outer = _ifc_outline(ents, arbitrary[2])
+  if not outer:
+    return None
+  area = _ifc_area(outer)
+  kind = ents[profile][0] if profile in ents else ""
+  if kind == "IFCARBITRARYPROFILEDEFWITHVOIDS" and len(arbitrary) > 3 and type(arbitrary[3]) is list:
+    for curve in arbitrary[3]:
+      inner = _ifc_outline(ents, curve)
+      if inner:
+        area -= _ifc_area(inner)
+  return area if area > 0.0 else None
+
+
+def _ifc_footprint_area(ents, representation):
+  """Largest extruded profile area on a product representation."""
+  found = []
+  stack = [representation] if type(representation) is _IfcRef else []
+  seen = set()
+  while stack:
+    cur = stack.pop()
+    if cur in seen or cur not in ents:
+      continue
+    seen.add(cur)
+    name, args = ents[cur]
+    if name == "IFCEXTRUDEDAREASOLID" and args:
+      area = _ifc_profile_area(ents, args[0])
+      if area is not None:
+        found.append(area)
+      continue
+    stack.extend(_ifc_all_refs(args))
+  return max(found) if found else None
+
+
+def _ifc_storey_count(ents, building):
+  count = 0
+  for name, args in ents.values():
+    if name != "IFCRELAGGREGATES" or len(args) < 6 or args[4] != building:
+      continue
+    related = args[5] if type(args[5]) is list else []
+    count += sum(1 for ref in related if _ifc_known(ents, ref, "IFCBUILDINGSTOREY") is not None)
+  return count
+
+
+def _ifc_floor_area_props(ents, building):
+  """Declared floor-area properties attached to one building."""
+  found = []
+  for name, args in ents.values():
+    if name != "IFCRELDEFINESBYPROPERTIES" or len(args) < 6:
+      continue
+    related = args[4] if type(args[4]) is list else []
+    if building not in related:
+      continue
+    definition = args[5]
+    items = definition if type(definition) is list else [definition]
+    for item in items:
+      pset = _ifc_known(ents, item, "IFCPROPERTYSET")
+      props = pset[4] if pset is not None and len(pset) > 4 and type(pset[4]) is list else []
+      for pref in props:
+        prop = _ifc_known(ents, pref, "IFCPROPERTYSINGLEVALUE")
+        if prop is None or not prop or not _ifc_is_floor_area_name(prop[0]):
+          continue
+        value = _ifc_number(prop[2]) if len(prop) > 2 else None
+        if value is not None:
+          found.append((prop[0], value))
+      quantities = _ifc_known(ents, item, "IFCELEMENTQUANTITY")
+      qlist = quantities[5] if quantities is not None and len(quantities) > 5 and type(quantities[5]) is list else []
+      for qref in qlist:
+        qty = _ifc_known(ents, qref, "IFCQUANTITYAREA")
+        if qty is None or not qty or not _ifc_is_floor_area_name(qty[0]):
+          continue
+        value = _ifc_number(qty[3]) if len(qty) > 3 else None
+        if value is not None:
+          found.append((qty[0], value))
+  return found
+
+
+def _ifc_gfa_issues(ents, report):
+  """Fail when a declared building floor area disagrees with the geometry."""
+  scale = _ifc_length_scale(ents)
+  for ident, (name, args) in ents.items():
+    if name != "IFCBUILDING" or len(args) < 7:
+      continue
+    props = _ifc_floor_area_props(ents, ident)
+    if not props:
+      continue
+    footprint = _ifc_footprint_area(ents, args[6])
+    storeys = _ifc_storey_count(ents, ident)
+    if footprint is None or storeys < 1:
+      continue
+    measured = footprint * storeys
+    label = args[2] if len(args) > 2 and type(args[2]) is str and args[2] else "#%d" % ident
+    for prop_name, declared in props:
+      value = measured
+      if scale is not None and _ifc_declares_square_metres(ents, prop_name):
+        value = measured * scale * scale
+      basis = max(abs(declared), abs(value))
+      if basis <= 0.0 or abs(declared - value) <= _IFC_GFA_TOL * basis:
+        continue
+      report.add(
+          ("gfa", ident, prop_name),
+          "IFC building %s declares %s %s but the extruded footprint times %d storey(s) measures %s"
+          % (label, prop_name, _ifc_fmt(declared), storeys, _ifc_fmt(value)),
+          "enlarge the footprint or the number of storeys to meet the declared area, or declare the measured value",
+      )
+
+
 def ifc_model_issues(text, budget=_IFC_BUDGET_SEC):
   """Return [(problem, fix), ...] for structural and geometric IFC errors."""
   deadline = time.monotonic() + budget
@@ -492,8 +665,10 @@ def ifc_model_issues(text, budget=_IFC_BUDGET_SEC):
         report.add(("slot", name, slot), "IFC #%d %s attribute %d (%s) %s" % (ident, name, slot + 1, label, found[0]),
                    found[1])
 
-  if known_layout and not partial and not report.groups:
-    _ifc_walk(ents, report, deadline)
+  if known_layout and not partial:
+    if not report.groups:
+      _ifc_walk(ents, report, deadline)
+    _ifc_gfa_issues(ents, report)
   return report.issues()
 
 
